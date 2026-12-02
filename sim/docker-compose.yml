@@ -1,0 +1,248 @@
+# End-to-End Chaos & tc/netem Simulation Harness (Phase 8)
+# Launches:
+#   - 3 Raft coordinator nodes + mock drand beacon + mock RFC 3161 TSA
+#   - 3 simulated Tier 1 PCs (150 Mbps up, 20 ms RTT, 5 ms jitter)
+#   - 5 simulated Tier 2 PCs across 5 distinct mock ASNs (50 Mbps up, 20 ms RTT, 8 ms jitter, RAM-offload)
+#   - 4 simulated Tier 3 PCs (15 Mbps up, 70 ms RTT)
+
+x-coord-common: &coord-common
+  build:
+    context: ../control-plane
+    dockerfile: Dockerfile
+  networks:
+    - dmoe_sim_net
+
+x-worker-common: &worker-common
+  build:
+    context: ../worker
+    dockerfile: Dockerfile.rootless
+  user: "10001:10001"
+  read_only: true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=256m
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 128
+  networks:
+    - dmoe_sim_net
+
+services:
+  # --- Control Plane: 3-Node Raft Coordinator Cluster ---
+  coord-1:
+    <<: *coord-common
+    command:
+      - --id=coord-1
+      - --cluster-id=dmoe-sim-v1
+      - --raft-addr=0.0.0.0:7001
+      - --grpc-addr=0.0.0.0:8001
+      - --data-dir=/tmp/coord-1
+      - --bootstrap-peers=coord-1=coord-1:7001,coord-2=coord-2:7002,coord-3=coord-3:7003
+      - --coord-seed-hex=9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60
+      - --mock-tsa
+      - --anchor-interval=60s
+
+  coord-2:
+    <<: *coord-common
+    command:
+      - --id=coord-2
+      - --cluster-id=dmoe-sim-v1
+      - --raft-addr=0.0.0.0:7002
+      - --grpc-addr=0.0.0.0:8002
+      - --data-dir=/tmp/coord-2
+      - --coord-seed-hex=9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60
+
+  coord-3:
+    <<: *coord-common
+    command:
+      - --id=coord-3
+      - --cluster-id=dmoe-sim-v1
+      - --raft-addr=0.0.0.0:7003
+      - --grpc-addr=0.0.0.0:8003
+      - --data-dir=/tmp/coord-3
+      - --coord-seed-hex=9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60
+
+  # --- Tier 1 Simulated PCs (150 Mbps up, 20 ms RTT, 5 ms jitter) ---
+  tier1-pc-1:
+    <<: *worker-common
+    cpus: 2.0
+    mem_limit: 2g
+    memswap_limit: 2g
+    environment:
+      DMOE_TIER: tier1
+      DMOE_ASN: "65101"
+      DMOE_IP_PREFIX: "198.51.101.0/24"
+      DMOE_REGION: "global"
+      DMOE_UPLOAD_MBPS: "150"
+      DMOE_RTT_MS: "20"
+      DMOE_JITTER_MS: "5"
+      DMOE_ZERO_OFFLOAD: "0"
+
+  tier1-pc-2:
+    <<: *worker-common
+    cpus: 2.0
+    mem_limit: 2g
+    memswap_limit: 2g
+    environment:
+      DMOE_TIER: tier1
+      DMOE_ASN: "65102"
+      DMOE_IP_PREFIX: "198.51.102.0/24"
+      DMOE_REGION: "global"
+      DMOE_UPLOAD_MBPS: "150"
+      DMOE_RTT_MS: "20"
+      DMOE_JITTER_MS: "5"
+      DMOE_ZERO_OFFLOAD: "0"
+
+  tier1-pc-3:
+    <<: *worker-common
+    cpus: 2.0
+    mem_limit: 2g
+    memswap_limit: 2g
+    environment:
+      DMOE_TIER: tier1
+      DMOE_ASN: "65103"
+      DMOE_IP_PREFIX: "198.51.103.0/24"
+      DMOE_REGION: "global"
+      DMOE_UPLOAD_MBPS: "150"
+      DMOE_RTT_MS: "20"
+      DMOE_JITTER_MS: "5"
+      DMOE_ZERO_OFFLOAD: "0"
+
+  # --- Tier 2 Simulated PCs across 5 Distinct ASNs (50 Mbps up, 20 ms RTT, 8 ms jitter, RAM-offload) ---
+  tier2-pc-1:
+    <<: *worker-common
+    cpus: 1.0
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    environment:
+      DMOE_TIER: tier2
+      DMOE_ASN: "64601"
+      DMOE_IP_PREFIX: "203.0.101.0/24"
+      DMOE_REGION: "us-east"
+      DMOE_UPLOAD_MBPS: "50"
+      DMOE_RTT_MS: "20"
+      DMOE_JITTER_MS: "8"
+      DMOE_ZERO_OFFLOAD: "1"
+
+  tier2-pc-2:
+    <<: *worker-common
+    cpus: 1.0
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    environment:
+      DMOE_TIER: tier2
+      DMOE_ASN: "64602"
+      DMOE_IP_PREFIX: "203.0.102.0/24"
+      DMOE_REGION: "us-east"
+      DMOE_UPLOAD_MBPS: "50"
+      DMOE_RTT_MS: "20"
+      DMOE_JITTER_MS: "8"
+      DMOE_ZERO_OFFLOAD: "1"
+
+  tier2-pc-3:
+    <<: *worker-common
+    cpus: 1.0
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    environment:
+      DMOE_TIER: tier2
+      DMOE_ASN: "64603"
+      DMOE_IP_PREFIX: "203.0.103.0/24"
+      DMOE_REGION: "us-east"
+      DMOE_UPLOAD_MBPS: "50"
+      DMOE_RTT_MS: "20"
+      DMOE_JITTER_MS: "8"
+      DMOE_ZERO_OFFLOAD: "1"
+
+  tier2-pc-4:
+    <<: *worker-common
+    cpus: 1.0
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    environment:
+      DMOE_TIER: tier2
+      DMOE_ASN: "64604"
+      DMOE_IP_PREFIX: "203.0.104.0/24"
+      DMOE_REGION: "us-east"
+      DMOE_UPLOAD_MBPS: "50"
+      DMOE_RTT_MS: "20"
+      DMOE_JITTER_MS: "8"
+      DMOE_ZERO_OFFLOAD: "1"
+
+  tier2-pc-5:
+    <<: *worker-common
+    cpus: 1.0
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    environment:
+      DMOE_TIER: tier2
+      DMOE_ASN: "64605"
+      DMOE_IP_PREFIX: "203.0.105.0/24"
+      DMOE_REGION: "us-east"
+      DMOE_UPLOAD_MBPS: "50"
+      DMOE_RTT_MS: "20"
+      DMOE_JITTER_MS: "8"
+      DMOE_ZERO_OFFLOAD: "1"
+
+  # --- Tier 3 Simulated PCs (15 Mbps up, 70 ms RTT) ---
+  tier3-pc-1:
+    <<: *worker-common
+    cpus: 0.5
+    mem_limit: 768m
+    memswap_limit: 768m
+    environment:
+      DMOE_TIER: tier3
+      DMOE_ASN: "64701"
+      DMOE_IP_PREFIX: "192.0.2.0/24"
+      DMOE_REGION: "global"
+      DMOE_UPLOAD_MBPS: "15"
+      DMOE_RTT_MS: "70"
+      DMOE_JITTER_MS: "15"
+
+  tier3-pc-2:
+    <<: *worker-common
+    cpus: 0.5
+    mem_limit: 768m
+    memswap_limit: 768m
+    environment:
+      DMOE_TIER: tier3
+      DMOE_ASN: "64702"
+      DMOE_IP_PREFIX: "192.0.3.0/24"
+      DMOE_REGION: "global"
+      DMOE_UPLOAD_MBPS: "15"
+      DMOE_RTT_MS: "70"
+      DMOE_JITTER_MS: "15"
+
+  tier3-pc-3:
+    <<: *worker-common
+    cpus: 0.5
+    mem_limit: 768m
+    memswap_limit: 768m
+    environment:
+      DMOE_TIER: tier3
+      DMOE_ASN: "64703"
+      DMOE_IP_PREFIX: "192.0.4.0/24"
+      DMOE_REGION: "global"
+      DMOE_UPLOAD_MBPS: "15"
+      DMOE_RTT_MS: "70"
+      DMOE_JITTER_MS: "15"
+
+  tier3-pc-4:
+    <<: *worker-common
+    cpus: 0.5
+    mem_limit: 768m
+    memswap_limit: 768m
+    environment:
+      DMOE_TIER: tier3
+      DMOE_ASN: "64704"
+      DMOE_IP_PREFIX: "192.0.5.0/24"
+      DMOE_REGION: "global"
+      DMOE_UPLOAD_MBPS: "15"
+      DMOE_RTT_MS: "70"
+      DMOE_JITTER_MS: "15"
+
+networks:
+  dmoe_sim_net:
+    driver: bridge
+    internal: true

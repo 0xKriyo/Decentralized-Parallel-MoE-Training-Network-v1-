@@ -1,0 +1,246 @@
+syntax = "proto3";
+
+package dmoe.dataplane.v1;
+
+import "control.proto";
+import "transparency.proto";
+
+option go_package = "github.com/dmoe/control-plane/gen/proto/dataplane/v1;dataplanev1";
+
+enum PipelineFrameDirection {
+  PIPELINE_FRAME_DIRECTION_UNSPECIFIED = 0;
+  PIPELINE_FRAME_DIRECTION_FORWARD = 1;
+  PIPELINE_FRAME_DIRECTION_BACKWARD = 2;
+}
+
+enum AuditOutcome {
+  AUDIT_OUTCOME_UNSPECIFIED = 0;
+  AUDIT_OUTCOME_PASS = 1;
+  AUDIT_OUTCOME_CHEAT_DETECTED = 2;
+  AUDIT_OUTCOME_INCONCLUSIVE_DRIFT = 3;
+}
+
+message SparseStepCommitment {
+  uint64 step_index = 1;
+  bytes param_shard_sha256 = 2;
+  bytes rng_state_sha256 = 3;
+  bytes combined_hash = 4;
+}
+
+message SparseLoCoChunk {
+  string tensor_name = 1;
+  uint32 total_elements = 2;
+  uint32 topk_count = 3;
+  bytes indices_bytes = 4;
+  bytes quantized_2bit_values = 5;
+  float scale_factor = 6;
+  float zero_point = 7;
+}
+
+message AckedShardManifestEntry {
+  string shard_id = 1;
+  uint64 fencing_token = 2;
+  uint32 tokens_processed = 3;
+  bytes coordinator_sig = 4;
+}
+
+message SparseLoCoEnvelope {
+  uint64 round_id = 1;
+  uint32 expert_group_id = 2;
+  string sender_peer_id = 3;
+  bytes sender_pub_key = 4;
+  uint64 total_tokens_processed = 5;
+  uint32 inner_steps = 6;
+  repeated SparseLoCoChunk compressed_deltas = 7;
+  repeated AckedShardManifestEntry acked_manifest = 8;
+  repeated SparseStepCommitment sparse_step_hashes = 9;
+  dmoe.transparency.v1.SignedTreeHead latest_sth = 10;
+  string base_checkpoint_blake3 = 11;
+  int64 created_unix_ms = 12;
+  bytes sender_sig = 13;
+}
+
+message PipelineFrame {
+  uint64 round_id = 1;
+  uint32 pipeline_id = 2;
+  uint32 micro_batch_id = 3;
+  uint32 src_stage = 4;
+  uint32 dst_stage = 5;
+  PipelineFrameDirection direction = 6;
+  dmoe.control.v1.PipelineCompressionMode compression_mode = 7;
+  repeated uint32 original_shape = 8;
+  string dtype = 9;
+  uint32 compressed_rank = 10;
+  uint64 prf_seed_nonce = 11;
+  bytes payload = 12;
+  bytes blake3_checksum = 13;
+  bool abort_signal = 14;
+}
+
+message PipelineAck {
+  bool accepted = 1;
+  uint32 micro_batch_id = 2;
+}
+
+message TOPLOCProof {
+  uint64 round_id = 1;
+  string worker_peer_id = 2;
+  bytes worker_pub_key = 3;
+  string task_id = 4;
+  uint32 chunk_index = 5;
+  uint32 token_count = 6;
+  repeated uint32 topk_indices = 7;
+  repeated bytes poly_coefficients = 8;
+  string model_checkpoint_blake3 = 9;
+  string gpu_arch = 10;
+  bytes worker_sig = 11;
+}
+
+message TOPLOCProofAck {
+  bool accepted = 1;
+  bool selected_for_spot_check = 2;
+}
+
+message ReplayAuditChallenge {
+  string challenge_id = 1;
+  uint64 round_id = 2;
+  string target_peer_id = 3;
+  string auditor_peer_id = 4;
+  string base_checkpoint_blake3 = 5;
+  uint64 segment_start_step = 6;
+  uint64 segment_end_step = 7;
+  repeated AckedShardManifestEntry shard_manifest = 8;
+  repeated SparseStepCommitment claimed_commitments = 9;
+  bytes drand_selection_proof = 10;
+  int64 issued_unix_ms = 11;
+  bytes coordinator_sig = 12;
+}
+
+message ReplayAuditVerdict {
+  string challenge_id = 1;
+  uint64 round_id = 2;
+  string target_peer_id = 3;
+  string auditor_peer_id = 4;
+  bytes auditor_pub_key = 5;
+  AuditOutcome outcome = 6;
+  uint64 divergent_step_index = 7;
+  bytes expected_step_hash = 8;
+  bytes observed_step_hash = 9;
+  double max_ulp_delta = 10;
+  double max_abs_delta = 11;
+  string auditor_gpu_arch = 12;
+  int64 verified_unix_ms = 13;
+  bytes auditor_sig = 14;
+}
+
+message ReplayAuditVerdictAck {
+  bool accepted = 1;
+  bool target_evicted = 2;
+  uint64 log_leaf_index = 3;
+  dmoe.transparency.v1.SignedTreeHead latest_sth = 4;
+}
+
+message PutCheckpointRequest {
+  string local_path = 1;
+  uint64 round_id = 2;
+}
+
+message PutCheckpointResponse {
+  string blake3_root = 1;
+  uint64 total_bytes = 2;
+}
+
+message SwarmCheckpointRequest {
+  string blake3_root = 1;
+  repeated string peer_iroh_ids = 2;
+  string output_path = 3;
+}
+
+message SwarmCheckpointResponse {
+  bool verified = 1;
+  uint64 total_bytes = 2;
+  string output_path = 3;
+}
+
+message SendPipelineTensorRequest {
+  PipelineFrame frame = 1;
+}
+
+message SendPipelineTensorResponse {
+  PipelineAck ack = 1;
+}
+
+message RecvPipelineTensorRequest {
+  uint64 round_id = 1;
+  uint32 pipeline_id = 2;
+  uint32 local_stage = 3;
+}
+
+message RecvPipelineTensorResponse {
+  PipelineFrame frame = 1;
+}
+
+message GossipDeltaRequest {
+  SparseLoCoEnvelope envelope = 1;
+}
+
+message GossipDeltaResponse {
+  bool published = 1;
+  uint32 peers_contacted = 2;
+}
+
+message SubscribeDeltasRequest {
+  uint64 round_id = 1;
+  uint32 expert_group_id = 2;
+}
+
+message SubscribeDeltasResponse {
+  SparseLoCoEnvelope envelope = 1;
+}
+
+message SubscribeEquivocationAlertsRequest {}
+
+message SubscribeEquivocationAlertsResponse {
+  dmoe.transparency.v1.EquivocationProof proof = 1;
+}
+
+message SubmitTOPLOCProofRequest {
+  TOPLOCProof proof = 1;
+}
+
+message SubmitTOPLOCProofResponse {
+  TOPLOCProofAck ack = 1;
+}
+
+message PollAuditChallengesRequest {
+  string auditor_peer_id = 1;
+  uint64 round_id = 2;
+}
+
+message PollAuditChallengesResponse {
+  repeated ReplayAuditChallenge challenges = 1;
+}
+
+message SubmitReplayAuditVerdictRequest {
+  ReplayAuditVerdict verdict = 1;
+}
+
+message SubmitReplayAuditVerdictResponse {
+  ReplayAuditVerdictAck ack = 1;
+}
+
+service MeshDaemonService {
+  rpc PutCheckpoint(PutCheckpointRequest) returns (PutCheckpointResponse);
+  rpc SwarmCheckpoint(SwarmCheckpointRequest) returns (SwarmCheckpointResponse);
+  rpc SendPipelineTensor(SendPipelineTensorRequest) returns (SendPipelineTensorResponse);
+  rpc RecvPipelineTensor(RecvPipelineTensorRequest) returns (stream RecvPipelineTensorResponse);
+  rpc GossipDelta(GossipDeltaRequest) returns (GossipDeltaResponse);
+  rpc SubscribeDeltas(SubscribeDeltasRequest) returns (stream SubscribeDeltasResponse);
+  rpc SubscribeEquivocationAlerts(SubscribeEquivocationAlertsRequest) returns (stream SubscribeEquivocationAlertsResponse);
+}
+
+service AuditService {
+  rpc SubmitTOPLOCProof(SubmitTOPLOCProofRequest) returns (SubmitTOPLOCProofResponse);
+  rpc PollAuditChallenges(PollAuditChallengesRequest) returns (PollAuditChallengesResponse);
+  rpc SubmitReplayAuditVerdict(SubmitReplayAuditVerdictRequest) returns (SubmitReplayAuditVerdictResponse);
+}

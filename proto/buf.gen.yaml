@@ -1,0 +1,22 @@
+version: v2
+clean: true
+plugins:
+  - local: protoc-gen-go
+    out: ../control-plane/gen/proto
+    opt:
+      - module=github.com/dmoe/control-plane/gen/proto
+  - local: protoc-gen-go-grpc
+    out: ../control-plane/gen/proto
+    opt:
+      - module=github.com/dmoe/control-plane/gen/proto
+  - local: protoc-gen-prost
+    out: ../data-plane/crates/dmoe-common/src/proto
+    opt:
+      - file_descriptor_set
+  - local: protoc-gen-prost-crate
+    out: ../data-plane/crates/dmoe-common/src/proto
+    opt:
+      - no_features
+      - include_file=mod.rs
+  - local: protoc-gen-tonic
+    out: ../data-plane/crates/dmoe-common/src/proto

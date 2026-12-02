@@ -1,0 +1,23 @@
+# Go
+control-plane/bin/
+*.test
+*.out
+
+# Rust
+data-plane/target/
+**/*.rs.bk
+
+# Python
+worker/.venv/
+worker/.pytest_cache/
+.pytest_cache/
+**/__pycache__/
+**/*.py[cod]
+*.egg-info/
+
+# Local runtime & test artifacts
+.tmp/
+data/
+*.db
+*.bolt
+*.log

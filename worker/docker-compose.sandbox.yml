@@ -1,0 +1,70 @@
+# Hardened Rootless Worker Runtime Profiles (Phase 7)
+# Enforces read-only rootfs, bounded ephemeral /tmp, zero Linux capabilities,
+# no-new-privileges, strict cgroup CPU/RAM/PID quotas, and isolated internal networking.
+
+x-hardened-worker: &hardened-worker
+  build:
+    context: .
+    dockerfile: Dockerfile.rootless
+  user: "10001:10001"
+  read_only: true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=256m
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 128
+  networks:
+    - dmoe_isolated_internal
+  environment:
+    DMOE_SCRATCH_DIR: /tmp/dmoe-scratch
+    DMOE_MAX_GPU_TEMP_C: "83.0"
+
+services:
+  worker-tier1:
+    <<: *hardened-worker
+    profiles: ["tier1"]
+    cpus: 4.0
+    mem_limit: 8g
+    memswap_limit: 8g
+    environment:
+      DMOE_SCRATCH_DIR: /tmp/dmoe-scratch
+      DMOE_TIER_PROFILE: tier1
+      DMOE_MAX_GPU_TEMP_C: "83.0"
+
+  worker-tier2:
+    <<: *hardened-worker
+    profiles: ["tier2"]
+    cpus: 2.0
+    mem_limit: 4g
+    memswap_limit: 4g
+    environment:
+      DMOE_SCRATCH_DIR: /tmp/dmoe-scratch
+      DMOE_TIER_PROFILE: tier2
+      DMOE_MAX_GPU_TEMP_C: "83.0"
+
+  worker-tier3:
+    <<: *hardened-worker
+    profiles: ["tier3"]
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 1g
+    environment:
+      DMOE_SCRATCH_DIR: /tmp/dmoe-scratch
+      DMOE_TIER_PROFILE: tier3
+      DMOE_MAX_GPU_TEMP_C: "83.0"
+
+  worker-security-smoke:
+    <<: *hardened-worker
+    profiles: ["smoke"]
+    cpus: 1.0
+    mem_limit: 256m
+    memswap_limit: 256m
+    command: ["--mode", "security-smoke"]
+
+networks:
+  # --internal disables default gateway & external routing, blocking host LAN scanning & arbitrary egress.
+  dmoe_isolated_internal:
+    driver: bridge
+    internal: true

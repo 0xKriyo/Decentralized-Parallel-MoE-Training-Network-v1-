@@ -1,0 +1,73 @@
+{
+  "status": "PASS",
+  "raft_cluster_nodes": 3,
+  "rounds_completed": 5,
+  "effective_tokens_per_sec": 3600.37,
+  "validation_loss_trajectory": [
+    3.8825,
+    2.8397,
+    1.5905,
+    0.9481,
+    0.4855,
+    0.2367
+  ],
+  "bandwidth_per_tier": {
+    "tier1_envelope_bytes_total": 1184445,
+    "tier1_avg_upload_mbps": 2.0661,
+    "tier2_envelope_bytes_total": 2344026,
+    "tier2_pipeline_compressed_bytes": 6240,
+    "tier2_pipeline_raw_fp16_bytes": 147456,
+    "tier2_pipeline_compression_reduction_pct": 95.77,
+    "tier3_configured_cap_mbps": 15.0
+  },
+  "fail_fast_recovery_sec": 0.2769,
+  "audit_latency_ms": 864.69,
+  "rfc3161_tsa_anchor_leaf_index": 263,
+  "scenarios": {
+    "A_heterogeneous_dylu": {
+      "passed": true,
+      "monotonic_loss_decrease": true,
+      "initial_loss": 3.8825,
+      "final_loss": 0.2367
+    },
+    "B_zombie_lease_sigstop": {
+      "passed": true,
+      "signal_freeze": "SIGSTOP/SIGCONT",
+      "stale_token_rejected": 1,
+      "committed_highest_token": 2
+    },
+    "C_tier2_crash_griefing": {
+      "passed": true,
+      "fail_fast_recovery_sec": 0.2769,
+      "stage2_penalty_applied": -0.25,
+      "tier3_spillover_tasks": [
+        6,
+        6,
+        6
+      ],
+      "repeat_drop_status": 1
+    },
+    "D_regional_asn_sybil": {
+      "passed": true,
+      "sybil_peers_tested": 4,
+      "shared_asn": 64999,
+      "tier2_pipelines_formed": 0
+    },
+    "E_byzantine_poisoning": {
+      "passed": true,
+      "loud_attackers_clipped_by_multikrum": 2,
+      "stealth_divergent_step_bisected": 27,
+      "transparency_log_eviction_leaf": 270,
+      "banned_from_next_vrf_roster": true
+    },
+    "F_coordinator_split_view": {
+      "detection_latency_ms": 176.05,
+      "equivocation_proofs_verified": 4,
+      "gossip_cycles": 1,
+      "honest_peers_halted": 4,
+      "passed": true,
+      "peers_contacted_gossip": 3,
+      "peers_total": 4
+    }
+  }
+}

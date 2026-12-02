@@ -1,0 +1,56 @@
+# syntax=docker/dockerfile:1.7
+# Hardened Rootless OCI Worker Image (Phase 7)
+# - Runs strictly as non-root UID/GID 10001:10001
+# - Immutable /app owned by root:root (read-only), zero SUID/SGID binaries
+# - Designed for: --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m
+#                 --cap-drop=ALL --security-opt no-new-privileges:true --pids-limit=128
+
+FROM python:3.12.9-slim-bookworm AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    UV_LINK_MODE=copy
+
+WORKDIR /build
+
+RUN pip install --no-cache-dir "uv==0.6.14"
+
+COPY pyproject.toml uv.lock* ./
+COPY src ./src
+
+# Install dependencies into an isolated venv (CPU-only wheel option supported via ARG TORCH_INDEX_URL)
+ARG TORCH_INDEX_URL=""
+RUN uv venv /opt/venv && \
+    if [ -n "$TORCH_INDEX_URL" ]; then \
+        uv pip install --python /opt/venv/bin/python --extra-index-url "$TORCH_INDEX_URL" .; \
+    else \
+        uv pip install --python /opt/venv/bin/python .; \
+    fi
+
+FROM python:3.12.9-slim-bookworm AS runtime
+
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH="/app/src:/app/src/proto" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/tmp \
+    TMPDIR=/tmp \
+    DMOE_SCRATCH_DIR=/tmp/dmoe-scratch
+
+# Create non-root unprivileged UID/GID 10001 and strip all setuid/setgid bits across rootfs.
+RUN groupadd --gid 10001 --system dmoe && \
+    useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin dmoe && \
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
+
+WORKDIR /app
+
+COPY --from=builder --chown=root:root /opt/venv /opt/venv
+COPY --chown=root:root src /app/src
+
+# Make /app strictly read-only for UID 10001 even prior to runtime --read-only mount.
+RUN chmod -R a-w /app /opt/venv
+
+USER 10001:10001
+
+ENTRYPOINT ["python", "-m", "agent.entrypoint"]
+CMD ["--mode", "daemon"]

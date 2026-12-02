@@ -1,0 +1,124 @@
+syntax = "proto3";
+
+package dmoe.transparency.v1;
+
+option go_package = "github.com/dmoe/control-plane/gen/proto/transparency/v1;transparencyv1";
+
+enum LogEntryType {
+  LOG_ENTRY_TYPE_UNSPECIFIED = 0;
+  LOG_ENTRY_TYPE_ROSTER_COMMITMENT = 1;
+  LOG_ENTRY_TYPE_LEASE_FENCE_COMMIT = 2;
+  LOG_ENTRY_TYPE_FAULT_PENALTY = 3;
+  LOG_ENTRY_TYPE_AUDIT_EVICTION = 4;
+  LOG_ENTRY_TYPE_TSA_ANCHOR = 5;
+  LOG_ENTRY_TYPE_EQUIVOCATION_ALERT = 6;
+}
+
+message TransparencyLogEntry {
+  uint64 leaf_index = 1;
+  LogEntryType entry_type = 2;
+  uint64 round_id = 3;
+  uint64 raft_term = 4;
+  int64 timestamp_unix_ms = 5;
+  bytes payload = 6;
+  bytes leaf_hash = 7;
+}
+
+message SignedTreeHead {
+  uint64 tree_size = 1;
+  bytes root_hash = 2;
+  int64 timestamp_unix_ms = 3;
+  uint64 raft_term = 4;
+  bytes coordinator_pub_key = 5;
+  bytes coordinator_sig = 6;
+  string cluster_id = 7;
+}
+
+message InclusionProof {
+  uint64 leaf_index = 1;
+  uint64 tree_size = 2;
+  bytes leaf_hash = 3;
+  repeated bytes audit_path = 4;
+  SignedTreeHead sth = 5;
+}
+
+message ConsistencyProof {
+  uint64 first_tree_size = 1;
+  uint64 second_tree_size = 2;
+  repeated bytes proof_hashes = 3;
+  SignedTreeHead first_sth = 4;
+  SignedTreeHead second_sth = 5;
+}
+
+message EquivocationProof {
+  SignedTreeHead first_sth = 1;
+  SignedTreeHead second_sth = 2;
+  bytes reporter_pub_key = 3;
+  int64 detected_unix_ms = 4;
+  string reason = 5;
+  ConsistencyProof failed_consistency_proof = 6;
+  bytes reporter_sig = 7;
+}
+
+message TSAAnchorRecord {
+  SignedTreeHead anchored_sth = 1;
+  string tsa_url = 2;
+  bytes rfc3161_token = 3;
+  int64 anchored_unix_ms = 4;
+}
+
+message GetSignedTreeHeadRequest {}
+
+message GetSignedTreeHeadResponse {
+  SignedTreeHead sth = 1;
+}
+
+message GetInclusionProofRequest {
+  uint64 leaf_index = 1;
+  uint64 tree_size = 2;
+}
+
+message GetInclusionProofResponse {
+  InclusionProof proof = 1;
+}
+
+message GetConsistencyProofRequest {
+  uint64 first_tree_size = 1;
+  uint64 second_tree_size = 2;
+}
+
+message GetConsistencyProofResponse {
+  ConsistencyProof proof = 1;
+}
+
+message GetLogEntryRequest {
+  uint64 leaf_index = 1;
+}
+
+message GetLogEntryResponse {
+  TransparencyLogEntry entry = 1;
+}
+
+message GetLatestAnchorRequest {}
+
+message GetLatestAnchorResponse {
+  TSAAnchorRecord anchor = 1;
+}
+
+message ReportEquivocationRequest {
+  EquivocationProof proof = 1;
+}
+
+message ReportEquivocationResponse {
+  bool accepted = 1;
+  uint64 log_leaf_index = 2;
+}
+
+service TransparencyService {
+  rpc GetSignedTreeHead(GetSignedTreeHeadRequest) returns (GetSignedTreeHeadResponse);
+  rpc GetInclusionProof(GetInclusionProofRequest) returns (GetInclusionProofResponse);
+  rpc GetConsistencyProof(GetConsistencyProofRequest) returns (GetConsistencyProofResponse);
+  rpc GetLogEntry(GetLogEntryRequest) returns (GetLogEntryResponse);
+  rpc GetLatestAnchor(GetLatestAnchorRequest) returns (GetLatestAnchorResponse);
+  rpc ReportEquivocation(ReportEquivocationRequest) returns (ReportEquivocationResponse);
+}

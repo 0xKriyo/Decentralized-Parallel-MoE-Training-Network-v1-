@@ -1,0 +1,267 @@
+syntax = "proto3";
+
+package dmoe.control.v1;
+
+import "transparency.proto";
+
+option go_package = "github.com/dmoe/control-plane/gen/proto/control/v1;controlv1";
+
+enum Tier {
+  TIER_UNSPECIFIED = 0;
+  TIER_1 = 1;
+  TIER_2 = 2;
+  TIER_3 = 3;
+  TIER_PROBATION = 4;
+}
+
+enum PeerStatus {
+  PEER_STATUS_UNSPECIFIED = 0;
+  PEER_STATUS_PROBATION = 1;
+  PEER_STATUS_ACTIVE = 2;
+  PEER_STATUS_DEMOTED = 3;
+  PEER_STATUS_EVICTED = 4;
+}
+
+enum CommitStatus {
+  COMMIT_STATUS_UNSPECIFIED = 0;
+  COMMIT_STATUS_ACCEPTED = 1;
+  COMMIT_STATUS_REJECT_STALE = 2;
+  COMMIT_STATUS_REJECT_INVALID = 3;
+}
+
+enum PipelineCompressionMode {
+  PIPELINE_COMPRESSION_MODE_UNSPECIFIED = 0;
+  PIPELINE_COMPRESSION_MODE_SUBSPACE = 1;
+  PIPELINE_COMPRESSION_MODE_SHARED_PRF = 2;
+}
+
+message PeerIdentity {
+  string peer_id = 1;
+  bytes ed25519_pub_key = 2;
+  string iroh_node_id = 3;
+  repeated string direct_addrs = 4;
+  string gpu_arch = 5;
+  string region = 6;
+  uint32 asn = 7;
+  string ip_prefix = 8;
+}
+
+message PeerRttSample {
+  string target_peer_id = 1;
+  double rtt_ms = 2;
+  double jitter_p95_ms = 3;
+}
+
+message TelemetryReport {
+  PeerIdentity identity = 1;
+  int64 timestamp_unix_ms = 2;
+  uint64 vram_mb = 3;
+  uint64 system_ram_mb = 4;
+  double sustained_upload_mbps = 5;
+  double sustained_download_mbps = 6;
+  double rtt_to_coordinator_ms = 7;
+  double jitter_p95_ms = 8;
+  double benchmark_step_latency_ms = 9;
+  repeated PeerRttSample peer_rtts = 10;
+  double gpu_temp_celsius = 11;
+  uint64 current_round_id = 12;
+  bytes peer_sig = 13;
+}
+
+message TelemetryAck {
+  bool accepted = 1;
+  Tier current_tier = 2;
+  PeerStatus status = 3;
+  double reliability_score = 4;
+  uint32 consecutive_clean_rounds = 5;
+  dmoe.transparency.v1.SignedTreeHead latest_sth = 6;
+}
+
+message RosterLeaf {
+  PeerIdentity identity = 1;
+  Tier eligible_tier = 2;
+  double reliability_score = 3;
+  double benchmark_step_latency_ms = 4;
+  uint32 consecutive_clean_rounds = 5;
+}
+
+message VRFCommitment {
+  uint64 round_id = 1;
+  bytes roster_merkle_root = 2;
+  uint32 roster_size = 3;
+  uint64 commit_drand_round = 4;
+  uint64 reveal_drand_round = 5;
+  bytes drand_randomness = 6;
+  bytes drand_signature = 7;
+  int64 round_start_unix_ms = 8;
+  uint32 round_duration_sec = 9;
+  uint32 grace_duration_sec = 10;
+  uint64 log_leaf_index = 11;
+  bytes coordinator_sig = 12;
+}
+
+message PipelineStagePeer {
+  uint32 stage_index = 1;
+  string peer_id = 2;
+  bytes ed25519_pub_key = 3;
+  string iroh_node_id = 4;
+  uint32 asn = 5;
+  string ip_prefix = 6;
+  double benchmark_step_latency_ms = 7;
+}
+
+message TierAssignment {
+  uint64 round_id = 1;
+  string peer_id = 2;
+  Tier assigned_tier = 3;
+  uint32 expert_group_id = 4;
+  repeated uint32 assigned_expert_ids = 5;
+  uint32 pipeline_id = 6;
+  uint32 pipeline_stage_index = 7;
+  repeated PipelineStagePeer pipeline_peers = 8;
+  repeated PeerIdentity expert_group_peers = 9;
+  PipelineCompressionMode compression_mode = 10;
+  bytes round_seed = 11;
+  string checkpoint_blake3_root = 12;
+  VRFCommitment vrf_commitment = 13;
+  dmoe.transparency.v1.SignedTreeHead latest_sth = 14;
+}
+
+message LeaseRequest {
+  uint64 round_id = 1;
+  string peer_id = 2;
+  uint32 expert_group_id = 3;
+  uint32 max_tokens = 4;
+  int64 timestamp_unix_ms = 5;
+  bytes peer_sig = 6;
+}
+
+message LeaseGrant {
+  bool granted = 1;
+  uint64 round_id = 2;
+  string shard_id = 3;
+  uint64 fencing_token = 4;
+  uint64 dataset_offset = 5;
+  uint32 token_count = 6;
+  int64 issued_unix_ms = 7;
+  int64 expires_unix_ms = 8;
+  bytes coordinator_sig = 9;
+}
+
+message CommitRequest {
+  uint64 round_id = 1;
+  string peer_id = 2;
+  string shard_id = 3;
+  uint64 fencing_token = 4;
+  uint32 tokens_processed = 5;
+  bytes step_state_hash = 6;
+  int64 timestamp_unix_ms = 7;
+  bytes peer_sig = 8;
+}
+
+message CommitAck {
+  CommitStatus status = 1;
+  uint64 round_id = 2;
+  string peer_id = 3;
+  string shard_id = 4;
+  uint64 fencing_token = 5;
+  uint32 tokens_processed = 6;
+  uint64 current_highest_token = 7;
+  uint64 log_leaf_index = 8;
+  bytes coordinator_sig = 9;
+  dmoe.transparency.v1.SignedTreeHead latest_sth = 10;
+}
+
+message FaultReport {
+  uint64 round_id = 1;
+  uint32 pipeline_id = 2;
+  string reporter_peer_id = 3;
+  uint32 reporter_stage_index = 4;
+  string accused_peer_id = 5;
+  uint32 accused_stage_index = 6;
+  string fault_reason = 7;
+  int64 detected_unix_ms = 8;
+  bytes reporter_pub_key = 9;
+  bytes reporter_sig = 10;
+}
+
+message FaultReportAck {
+  bool accepted = 1;
+  bool penalty_applied = 2;
+  bool spillover_to_tier3 = 3;
+  dmoe.transparency.v1.SignedTreeHead latest_sth = 4;
+}
+
+message GetRoundRosterRequest {
+  uint64 round_id = 1;
+}
+
+message GetRoundRosterResponse {
+  VRFCommitment vrf_commitment = 1;
+  repeated RosterLeaf roster = 2;
+  dmoe.transparency.v1.SignedTreeHead latest_sth = 3;
+}
+
+message GetTierAssignmentRequest {
+  uint64 round_id = 1;
+  string peer_id = 2;
+}
+
+message GetTierAssignmentResponse {
+  TierAssignment assignment = 1;
+}
+
+message SubmitTelemetryRequest {
+  TelemetryReport report = 1;
+}
+
+message SubmitTelemetryResponse {
+  TelemetryAck ack = 1;
+}
+
+message SendHeartbeatRequest {
+  string peer_id = 1;
+  uint64 current_round_id = 2;
+  int64 timestamp_unix_ms = 3;
+  bytes peer_sig = 4;
+}
+
+message SendHeartbeatResponse {
+  bool alive = 1;
+  uint64 active_round_id = 2;
+  dmoe.transparency.v1.SignedTreeHead latest_sth = 3;
+}
+
+message RequestLeaseRequest {
+  LeaseRequest lease_request = 1;
+}
+
+message RequestLeaseResponse {
+  LeaseGrant lease_grant = 1;
+}
+
+message CommitLeaseRequest {
+  CommitRequest commit_request = 1;
+}
+
+message CommitLeaseResponse {
+  CommitAck commit_ack = 1;
+}
+
+message ReportFaultRequest {
+  FaultReport fault_report = 1;
+}
+
+message ReportFaultResponse {
+  FaultReportAck ack = 1;
+}
+
+service ControlService {
+  rpc SubmitTelemetry(SubmitTelemetryRequest) returns (SubmitTelemetryResponse);
+  rpc SendHeartbeat(SendHeartbeatRequest) returns (SendHeartbeatResponse);
+  rpc GetRoundRoster(GetRoundRosterRequest) returns (GetRoundRosterResponse);
+  rpc GetTierAssignment(GetTierAssignmentRequest) returns (GetTierAssignmentResponse);
+  rpc RequestLease(RequestLeaseRequest) returns (RequestLeaseResponse);
+  rpc CommitLease(CommitLeaseRequest) returns (CommitLeaseResponse);
+  rpc ReportFault(ReportFaultRequest) returns (ReportFaultResponse);
+}
