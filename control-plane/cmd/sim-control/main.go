@@ -118,6 +118,26 @@ func main() {
 		panic("failed to elect initial 3-node Raft leader")
 	}
 
+	// Start a real mTLS 1.3 + Ed25519 gRPC CoordinatorServer on the elected Raft leader so live
+	// Python `agent.entrypoint` daemons can talk directly to the 3-node Raft cluster over mTLS!
+	pki, err := server.NewDevClusterPKI("dmoe-phase8-chaos")
+	if err != nil {
+		panic(err)
+	}
+	srvTLS, err := pki.IssueServerTLSConfig([]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		panic(err)
+	}
+	grpcSrv, err := server.NewCoordinatorServer(leader, srvTLS)
+	if err != nil {
+		panic(err)
+	}
+	grpcAddr, err := grpcSrv.Start("127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer grpcSrv.Stop()
+
 	mux := http.NewServeMux()
 
 	writeJSON := func(w http.ResponseWriter, code int, v any) {
@@ -394,6 +414,61 @@ func main() {
 		})
 	})
 
+	mux.HandleFunc("/issue_worker_cert", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			SeedHex string `json:"seed_hex"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		seed, err := hex.DecodeString(body.SeedHex)
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		kp, err := crypto.KeyPairFromSeed(seed)
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		certPEM, keyPEM, caPEM, err := pki.IssueWorkerCertPEM(kp)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"peer_id":  kp.PeerID(),
+			"cert_pem": string(certPEM),
+			"key_pem":  string(keyPEM),
+			"ca_pem":   string(caPEM),
+		})
+	})
+
+	mux.HandleFunc("/register_audit_challenge", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ChallengeID   string `json:"challenge_id"`
+			RoundID       uint64 `json:"round_id"`
+			TargetPeerID  string `json:"target_peer_id"`
+			AuditorPeerID string `json:"auditor_peer_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		_, err := getLeader().RegisterAuditChallenge(&dataplanev1.ReplayAuditChallenge{
+			ChallengeId:   body.ChallengeID,
+			RoundId:       body.RoundID,
+			TargetPeerId:  body.TargetPeerID,
+			AuditorPeerId: body.AuditorPeerID,
+		}, 3*time.Second)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+
 	mux.HandleFunc("/anchor_now", func(w http.ResponseWriter, r *http.Request) {
 		ldr := getLeader()
 		sth := ldr.FSM().Log().GetSTH()
@@ -425,7 +500,9 @@ func main() {
 
 	ready := map[string]any{
 		"addr":              ln.Addr().String(),
+		"grpc_mtls_addr":    grpcAddr,
 		"coord_pub_key_hex": hex.EncodeToString(coordKey.PublicKey()),
+		"coord_seed_hex":    hex.EncodeToString(coordKey.Seed()),
 		"drand_pub_key_hex": hex.EncodeToString(beacon.PublicKey()),
 		"leader_id":         leader.ID(),
 		"raft_nodes":        3,

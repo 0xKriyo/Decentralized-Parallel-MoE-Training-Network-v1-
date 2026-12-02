@@ -250,6 +250,7 @@ class DyLUWorker:
         cfg: DyLURoundConfig,
         latest_sth: transparency_pb2.SignedTreeHead | None = None,
         before_commit_hook: Callable[[int, control_pb2.LeaseGrant], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> DyLURoundStats:
         """Run one wall-clock-bounded DyLU round and return the signed SparseLoCoEnvelope."""
         self.model.train()
@@ -266,6 +267,8 @@ class DyLUWorker:
         losses: list[float] = []
 
         while time.monotonic() < compute_deadline:
+            if stop_event is not None and stop_event.is_set():
+                break
             grant = self.lease_client.request_lease(
                 round_id=cfg.round_id,
                 peer_id=self.keypair.peer_id(),

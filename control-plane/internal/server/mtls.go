@@ -2,35 +2,42 @@
 package server
 
 import (
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
 	"net"
+	"net/url"
 	"os"
 	"time"
 
 	"github.com/dmoe/control-plane/internal/crypto"
 )
 
-// DevClusterPKI generates an in-memory Ed25519-backed X.509 CA and issues mTLS server and worker certificates.
-// Worker client certificates embed the worker's Ed25519 public key directly so mTLS identity and
-// Ed25519 RPC signing identity are cryptographically bound.
+const WorkerEd25519URIPrefix = "urn:dmoe:ed25519:"
+
+// DevClusterPKI generates an in-memory ECDSA P-256 X.509 CA (universally supported by
+// TLS 1.3 stacks including Go crypto/tls, BoringSSL/grpcio, and rustls) and issues mTLS
+// server and worker certificates. Worker client certificates embed the worker's Ed25519
+// public key in a CA-signed SAN URI (`urn:dmoe:ed25519:<hex>`) and CN (`<peerID>`) so
+// mTLS identity and Ed25519 RPC signing identity are cryptographically bound.
 type DevClusterPKI struct {
 	CACert    *x509.Certificate
 	CACertPEM []byte
 	CAPool    *x509.CertPool
-	caPriv    ed25519.PrivateKey
+	caPriv    *ecdsa.PrivateKey
 }
 
-// NewDevClusterPKI creates a self-signed Ed25519 root CA for local clusters and tests.
+// NewDevClusterPKI creates a self-signed ECDSA P-256 root CA for local clusters and tests.
 func NewDevClusterPKI(org string) (*DevClusterPKI, error) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate CA key: %w", err)
 	}
@@ -44,7 +51,7 @@ func NewDevClusterPKI(org string) (*DevClusterPKI, error) {
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
 		return nil, fmt.Errorf("create CA cert: %w", err)
 	}
@@ -63,15 +70,15 @@ func NewDevClusterPKI(org string) (*DevClusterPKI, error) {
 	}, nil
 }
 
-// IssueServerTLSConfig mints an Ed25519 mTLS server tls.Config enforcing TLS 1.3 and verified client certs.
-func (p *DevClusterPKI) IssueServerTLSConfig(dnsNames []string, ips []net.IP) (*tls.Config, error) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+// IssueServerCertPEM mints a PEM-encoded ECDSA P-256 mTLS server certificate & key.
+func (p *DevClusterPKI) IssueServerCertPEM(dnsNames []string, ips []net.IP) (certPEM, keyPEM, caPEM []byte, err error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, fmt.Errorf("generate server key: %w", err)
+		return nil, nil, nil, fmt.Errorf("generate server key: %w", err)
 	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	now := time.Now().UTC()
 	tmpl := &x509.Certificate{
@@ -80,17 +87,35 @@ func (p *DevClusterPKI) IssueServerTLSConfig(dnsNames []string, ips []net.IP) (*
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		DNSNames:     dnsNames,
 		IPAddresses:  ips,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.CACert, pub, p.caPriv)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.CACert, &priv.PublicKey, p.caPriv)
 	if err != nil {
-		return nil, fmt.Errorf("sign server cert: %w", err)
+		return nil, nil, nil, fmt.Errorf("sign server cert: %w", err)
 	}
-	tlsCert := tls.Certificate{
-		Certificate: [][]byte{der, p.CACert.Raw},
-		PrivateKey:  priv,
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("marshal server private key: %w", err)
+	}
+	certPEM = append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		p.CACertPEM...,
+	)
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+	return certPEM, keyPEM, append([]byte(nil), p.CACertPEM...), nil
+}
+
+// IssueServerTLSConfig mints an ECDSA P-256 mTLS server tls.Config enforcing TLS 1.3 and verified client certs.
+func (p *DevClusterPKI) IssueServerTLSConfig(dnsNames []string, ips []net.IP) (*tls.Config, error) {
+	certPEM, keyPEM, _, err := p.IssueServerCertPEM(dnsNames, ips)
+	if err != nil {
+		return nil, err
+	}
+	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("parse server key pair: %w", err)
 	}
 	return &tls.Config{
 		MinVersion:   tls.VersionTLS13,
@@ -100,17 +125,23 @@ func (p *DevClusterPKI) IssueServerTLSConfig(dnsNames []string, ips []net.IP) (*
 	}, nil
 }
 
-// IssueWorkerClientTLSConfig mints an mTLS client tls.Config bound directly to the worker's Ed25519 KeyPair.
-func (p *DevClusterPKI) IssueWorkerClientTLSConfig(workerKey *crypto.KeyPair, serverName string) (*tls.Config, error) {
+// IssueWorkerCertPEM mints a PEM-encoded ECDSA P-256 client certificate & private key
+// cryptographically bound by the cluster CA to workerKey's Ed25519 public key and peer ID.
+func (p *DevClusterPKI) IssueWorkerCertPEM(workerKey *crypto.KeyPair) (certPEM, keyPEM, caPEM []byte, err error) {
 	if workerKey == nil {
-		return nil, errors.New("workerKey is required")
+		return nil, nil, nil, errors.New("workerKey is required")
 	}
-	priv := ed25519.NewKeyFromSeed(workerKey.Seed())
-	pub := priv.Public().(ed25519.PublicKey)
-
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("generate worker TLS key: %w", err)
+	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
+	}
+	uri, err := url.Parse(WorkerEd25519URIPrefix + hex.EncodeToString(workerKey.PublicKey()))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("build worker identity URI: %w", err)
 	}
 	now := time.Now().UTC()
 	tmpl := &x509.Certificate{
@@ -120,14 +151,33 @@ func (p *DevClusterPKI) IssueWorkerClientTLSConfig(workerKey *crypto.KeyPair, se
 		NotAfter:     now.Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		URIs:         []*url.URL{uri},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.CACert, pub, p.caPriv)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.CACert, &priv.PublicKey, p.caPriv)
 	if err != nil {
-		return nil, fmt.Errorf("sign worker client cert: %w", err)
+		return nil, nil, nil, fmt.Errorf("sign worker client cert: %w", err)
 	}
-	tlsCert := tls.Certificate{
-		Certificate: [][]byte{der, p.CACert.Raw},
-		PrivateKey:  priv,
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("marshal worker private key: %w", err)
+	}
+	certPEM = append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		p.CACertPEM...,
+	)
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+	return certPEM, keyPEM, append([]byte(nil), p.CACertPEM...), nil
+}
+
+// IssueWorkerClientTLSConfig mints an mTLS client tls.Config bound directly to the worker's Ed25519 KeyPair.
+func (p *DevClusterPKI) IssueWorkerClientTLSConfig(workerKey *crypto.KeyPair, serverName string) (*tls.Config, error) {
+	certPEM, keyPEM, _, err := p.IssueWorkerCertPEM(workerKey)
+	if err != nil {
+		return nil, err
+	}
+	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("parse worker key pair: %w", err)
 	}
 	return &tls.Config{
 		MinVersion:   tls.VersionTLS13,

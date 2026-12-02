@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -259,15 +260,33 @@ func extractMTLSEd25519PubKey(ctx context.Context) ([]byte, error) {
 		return nil, errors.New("client certificate not verified")
 	}
 	leaf := tlsInfo.State.VerifiedChains[0][0]
-	pub, ok := leaf.PublicKey.(ed25519.PublicKey)
-	if !ok || len(pub) != crypto.PublicKeySize {
-		return nil, errors.New("client certificate public key is not Ed25519")
+	var pubBytes []byte
+	if pub, ok := leaf.PublicKey.(ed25519.PublicKey); ok && len(pub) == crypto.PublicKeySize {
+		pubBytes = []byte(pub)
+	} else {
+		// Support CA-verified ECDSA/RSA TLS 1.3 client certs (required by BoringSSL/grpcio)
+		// carrying a CA-signed `urn:dmoe:ed25519:<hex>` SAN URI binding the worker's Ed25519 key.
+		for _, u := range leaf.URIs {
+			rawURI := u.String()
+			if strings.HasPrefix(rawURI, WorkerEd25519URIPrefix) {
+				hexKey := strings.TrimPrefix(rawURI, WorkerEd25519URIPrefix)
+				decoded, decErr := hex.DecodeString(hexKey)
+				if decErr != nil || len(decoded) != crypto.PublicKeySize {
+					return nil, errors.New("client certificate has invalid urn:dmoe:ed25519 SAN URI")
+				}
+				pubBytes = decoded
+				break
+			}
+		}
+		if len(pubBytes) != crypto.PublicKeySize {
+			return nil, errors.New("client certificate is neither Ed25519 nor bound via urn:dmoe:ed25519 SAN URI")
+		}
 	}
-	expectedID := crypto.PeerIDFromPublicKey(pub)
+	expectedID := crypto.PeerIDFromPublicKey(pubBytes)
 	if leaf.Subject.CommonName != "" && leaf.Subject.CommonName != expectedID {
 		return nil, fmt.Errorf("client cert CN %q does not match Ed25519 peer ID %q", leaf.Subject.CommonName, expectedID)
 	}
-	return []byte(pub), nil
+	return pubBytes, nil
 }
 
 func firstMD(md metadata.MD, key string) string {

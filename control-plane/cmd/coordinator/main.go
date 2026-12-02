@@ -35,7 +35,9 @@ func main() {
 		bootstrapPeers    = flag.String("bootstrap-peers", "", "Comma-separated id=host:port list to bootstrap")
 		coordSeedFile     = flag.String("coord-seed-file", "", "Path to 0600 file containing 32-byte hex Ed25519 coordinator STH signing seed")
 		coordSeedHex      = flag.String("coord-seed-hex", "", "DEPRECATED (visible in /proc/cmdline): 32-byte hex Ed25519 coordinator seed")
-		drandPubKeyHex    = flag.String("drand-pubkey-hex", "", "32-byte hex drand beacon public key for VRF reveal verification")
+		mockDrand         = flag.Bool("mock-drand", false, "Use offline MockDrandBeacon verifier instead of real drand Quicknet BLS12-381")
+		mockDrandPubHex   = flag.String("drand-pubkey-hex", "", "32-byte hex MockDrandBeacon public key (only valid with --mock-drand)")
+		drandURL          = flag.String("drand-url", scheduler.DefaultQuicknetHTTPBase, "drand Quicknet HTTP API base URL")
 		requireASNLookup  = flag.Bool("require-asn-lookup", false, "Reject self-declared ASN/prefix if authoritative ASN lookup misses")
 		tsaURL            = flag.String("tsa-url", "", "RFC 3161 TSA URL (requires --tsa-cert-file unless --mock-tsa is set)")
 		tsaCertFile       = flag.String("tsa-cert-file", "", "PEM-encoded trusted RFC 3161 TSA X.509 certificate")
@@ -87,12 +89,23 @@ func main() {
 	}
 
 	var beaconVerifier scheduler.BeaconVerifier
-	if *drandPubKeyHex != "" {
-		pk, decErr := hex.DecodeString(strings.TrimSpace(*drandPubKeyHex))
+	if *mockDrand {
+		if *mockDrandPubHex == "" {
+			log.Fatalf("--drand-pubkey-hex is required when --mock-drand is enabled")
+		}
+		pk, decErr := hex.DecodeString(strings.TrimSpace(*mockDrandPubHex))
 		if decErr != nil || len(pk) != crypto.PublicKeySize {
 			log.Fatalf("invalid --drand-pubkey-hex (expected 32-byte hex)")
 		}
 		beaconVerifier = &scheduler.MockDrandVerifier{PubKey: pk}
+		log.Printf("drand verifier mode: OFFLINE MOCK (--mock-drand)")
+	} else {
+		qn, qErr := scheduler.NewQuicknetBeaconVerifier()
+		if qErr != nil {
+			log.Fatalf("init drand Quicknet BLS12-381 verifier: %v", qErr)
+		}
+		beaconVerifier = qn
+		log.Printf("drand verifier mode: Quicknet BLS12-381 (chain=%s url=%s)", qn.ChainHash(), *drandURL)
 	}
 
 	var raftSrvTLS, raftCliTLS *tls.Config

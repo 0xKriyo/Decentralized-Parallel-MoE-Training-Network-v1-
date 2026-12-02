@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
+import threading
 import time
 from dataclasses import dataclass
 
@@ -128,6 +129,7 @@ class Tier3StatelessWorker:
         prompt_len: int = 8,
         gen_tokens: int = 8,
         max_tasks: int | None = None,
+        stop_event: threading.Event | None = None,
     ) -> Tier3SpilloverResult:
         """Execute stateless rollout tasks until `deadline_monotonic`, emitting signed TOPLOC proofs."""
         self.model.eval()
@@ -137,6 +139,8 @@ class Tier3StatelessWorker:
         vocab = self.model.cfg.vocab_size
 
         while time.monotonic() < deadline_monotonic:
+            if stop_event is not None and stop_event.is_set():
+                break
             if max_tasks is not None and tasks_completed >= max_tasks:
                 break
             task_id = f"spillover-r{round_id}-{self.keypair.peer_id()[:8]}-{tasks_completed}"

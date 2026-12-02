@@ -12,7 +12,7 @@ UV := uv
 
 PROTO_FILES := proto/transparency.proto proto/control.proto proto/dataplane.proto
 
-.PHONY: proto proto-lint test-crypto test-go-crypto test-rust-crypto test-py-crypto test-cross-lang test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-phase7 test-phase7-docker test-chaos test-all clean
+.PHONY: proto proto-lint test-crypto test-go-crypto test-rust-crypto test-py-crypto test-cross-lang test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-phase7 test-phase7-docker test-phase9 test-chaos test-chaos-docker test-all clean
 
 proto-lint:
 	(cd proto && $(BUF) lint)
@@ -79,9 +79,19 @@ test-phase7:
 test-phase7-docker:
 	bash worker/sandbox/run_security_smoke.sh
 
+test-phase9:
+	(cd control-plane && $(GO) test -race -count=1 -v ./internal/scheduler/... ./internal/server/...)
+	(cd data-plane && $(CARGO) test --offline --workspace)
+	$(UV) run --offline --project worker pytest -v -s worker/tests/test_phase9_live_integration.py worker/tests/test_security_regressions.py
+	@echo "==> Phase 9 Live 3-Plane Integration + Quicknet BLS12-381 + Security Suites PASSED."
+
 test-chaos:
 	$(UV) run --offline --project worker pytest -v -s sim/tests/test_e2e_chaos.py
 	@echo "==> Phase 8 End-to-End Chaos Suite (5 DyLU rounds + all 6 fault scenarios + JSON benchmark report) PASSED."
+
+test-chaos-docker:
+	$(UV) run --offline --project worker pytest -v -s sim/tests/test_e2e_chaos_docker.py
+	@echo "==> Phase 9 Live-Container Docker Compose Chaos Suite PASSED."
 
 test-all: proto test-crypto test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-chaos
 	@echo "==> All phases (0 through 8) verification suites PASSED."
