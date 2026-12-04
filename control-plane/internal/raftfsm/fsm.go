@@ -252,6 +252,60 @@ func (f *FSM) GetPeerAdmission(peerID string) (*admission.PeerState, bool) {
 	return f.admission.GetPeer(peerID)
 }
 
+// GetAllPeers returns all admitted peers' reliability & admission summaries in sorted peer_id order.
+func (f *FSM) GetAllPeers() []string {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	snap := f.reliability.Snapshot()
+	ids := make([]string, len(snap.Records))
+	for i, r := range snap.Records {
+		ids[i] = r.PeerID
+	}
+	return ids
+}
+
+// GetRoundShards returns deterministic copies of all micro-shard lease records for roundID.
+func (f *FSM) GetRoundShards(roundID uint64) []leases.MicroShard {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.leases.GetRoundShards(roundID)
+}
+
+// GetRoundFaults returns deterministic copies of all recorded pipeline faults for roundID.
+func (f *FSM) GetRoundFaults(roundID uint64) []reliability.PendingFault {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.reliability.GetRoundFaults(roundID)
+}
+
+// GetAuditChallengeStatus returns a copy of the registered ReplayAuditChallenge record.
+func (f *FSM) GetAuditChallengeStatus(challengeID string) (AuditChallengeRecord, bool) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	rec, ok := f.challenges[challengeID]
+	if !ok {
+		return AuditChallengeRecord{}, false
+	}
+	cp := *rec
+	cp.ChallengeProto = append([]byte(nil), rec.ChallengeProto...)
+	return cp, true
+}
+
+// GetRoundAssignments returns all revealed TierAssignments for roundID.
+func (f *FSM) GetRoundAssignments(roundID uint64) (map[string]*controlv1.TierAssignment, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	rs, ok := f.rounds[roundID]
+	if !ok || !rs.Revealed || rs.Schedule == nil {
+		return nil, fmt.Errorf("round %d not revealed", roundID)
+	}
+	out := make(map[string]*controlv1.TierAssignment, len(rs.Schedule.Assignments))
+	for k, v := range rs.Schedule.Assignments {
+		out[k] = proto.Clone(v).(*controlv1.TierAssignment)
+	}
+	return out, nil
+}
+
 // GetRoundRoster returns clones of the committed VRFCommitment and frozen sorted Roster for roundID.
 func (f *FSM) GetRoundRoster(roundID uint64) (*controlv1.VRFCommitment, []*controlv1.RosterLeaf, error) {
 	f.mu.RLock()

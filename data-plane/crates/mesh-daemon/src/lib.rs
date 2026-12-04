@@ -246,8 +246,11 @@ impl MeshNode {
 
             let (tx, rx) = oneshot::channel::<()>();
             let handle = tokio::spawn(async move {
+                let grpc_svc = MeshDaemonServiceServer::new(svc)
+                    .max_decoding_message_size(32 * 1024 * 1024)
+                    .max_encoding_message_size(32 * 1024 * 1024);
                 let _ = tonic::transport::Server::builder()
-                    .add_service(MeshDaemonServiceServer::new(svc))
+                    .add_service(grpc_svc)
                     .serve_with_incoming_shutdown(incoming, async move {
                         let _ = rx.await;
                     })
@@ -316,6 +319,18 @@ impl MeshNode {
             .await
             .insert(id_str, addr.clone());
         self.gossip_sth.add_peer(addr).await;
+    }
+
+    /// Scopes SparseLoCo delta gossip for `expert_group_id` strictly to active Tier 1/2 group members.
+    pub async fn set_delta_group_peers(&self, expert_group_id: u32, peers: Vec<EndpointAddr>) {
+        self.gossip_sth
+            .set_delta_group_peers(expert_group_id, peers)
+            .await;
+    }
+
+    /// Switches this node into lightweight STH-only gossip mode (used for Tier 3 workers).
+    pub fn set_sth_only_mode(&self, enabled: bool) {
+        self.gossip_sth.set_sth_only_mode(enabled);
     }
 
     /// Registers a Tier 2 pipeline stage peer route `(round_id, pipeline_id, stage_index) -> EndpointAddr`

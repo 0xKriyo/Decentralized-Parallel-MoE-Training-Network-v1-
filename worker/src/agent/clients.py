@@ -147,7 +147,10 @@ class CoordinatorGRPCClient:
         server_name: str | None = None,
         timeout_sec: float = 10.0,
     ) -> None:
-        self.target = target
+        self.targets = [t.strip() for t in target.split(",") if t.strip()]
+        if not self.targets:
+            raise ValueError("CoordinatorGRPCClient requires at least one target")
+        self.target = self.targets[0]
         self.keypair = keypair
         self.timeout_sec = timeout_sec
 
@@ -163,111 +166,183 @@ class CoordinatorGRPCClient:
         if server_name:
             options.append(("grpc.ssl_target_name_override", server_name))
 
-        base_channel = grpc.secure_channel(target, creds, options=options)
-        self._channel = grpc.intercept_channel(base_channel, Ed25519RPCAuthInterceptor(keypair))
-        self._control = control_pb2_grpc.ControlServiceStub(self._channel)
-        self._transparency = transparency_pb2_grpc.TransparencyServiceStub(self._channel)
-        self._audit = dataplane_pb2_grpc.AuditServiceStub(self._channel)
+        interceptor = Ed25519RPCAuthInterceptor(keypair)
+        self._endpoints: list[
+            tuple[
+                grpc.Channel,
+                control_pb2_grpc.ControlServiceStub,
+                transparency_pb2_grpc.TransparencyServiceStub,
+                dataplane_pb2_grpc.AuditServiceStub,
+            ]
+        ] = []
+        for t in self.targets:
+            base_channel = grpc.secure_channel(t, creds, options=options)
+            ch = grpc.intercept_channel(base_channel, interceptor)
+            self._endpoints.append(
+                (
+                    ch,
+                    control_pb2_grpc.ControlServiceStub(ch),
+                    transparency_pb2_grpc.TransparencyServiceStub(ch),
+                    dataplane_pb2_grpc.AuditServiceStub(ch),
+                )
+            )
+        self._active_idx = 0
+
+    def _call(self, fn):
+        last_err: grpc.RpcError | None = None
+        n = len(self._endpoints)
+        for attempt in range(n):
+            idx = (self._active_idx + attempt) % n
+            _, ctrl, transp, audit = self._endpoints[idx]
+            try:
+                res = fn(ctrl, transp, audit)
+                self._active_idx = idx
+                return res
+            except grpc.RpcError as exc:
+                code = exc.code()
+                details = (exc.details() or "").lower()
+                if code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.FAILED_PRECONDITION) or (
+                    "not raft leader" in details
+                ):
+                    last_err = exc
+                    continue
+                raise
+        assert last_err is not None
+        raise last_err
 
     def close(self) -> None:
-        self._channel.close()
+        for ch, _, _, _ in self._endpoints:
+            ch.close()
 
     def get_signed_tree_head(self) -> transparency_pb2.SignedTreeHead:
-        resp = self._transparency.GetSignedTreeHead(
-            transparency_pb2.GetSignedTreeHeadRequest(), timeout=self.timeout_sec
+        resp = self._call(
+            lambda _c, t, _a: t.GetSignedTreeHead(
+                transparency_pb2.GetSignedTreeHeadRequest(), timeout=self.timeout_sec
+            )
         )
         return resp.sth
+
+    def get_log_entry(self, leaf_index: int) -> transparency_pb2.TransparencyLogEntry:
+        resp = self._call(
+            lambda _c, t, _a: t.GetLogEntry(
+                transparency_pb2.GetLogEntryRequest(leaf_index=leaf_index), timeout=self.timeout_sec
+            )
+        )
+        return resp.entry
 
     def report_equivocation(
         self, proof: transparency_pb2.EquivocationProof
     ) -> transparency_pb2.ReportEquivocationResponse:
-        return self._transparency.ReportEquivocation(
-            transparency_pb2.ReportEquivocationRequest(proof=proof), timeout=self.timeout_sec
+        return self._call(
+            lambda _c, t, _a: t.ReportEquivocation(
+                transparency_pb2.ReportEquivocationRequest(proof=proof), timeout=self.timeout_sec
+            )
         )
 
     def submit_telemetry(self, report: control_pb2.TelemetryReport) -> control_pb2.TelemetryAck:
-        resp = self._control.SubmitTelemetry(
-            control_pb2.SubmitTelemetryRequest(report=report), timeout=self.timeout_sec
+        resp = self._call(
+            lambda c, _t, _a: c.SubmitTelemetry(
+                control_pb2.SubmitTelemetryRequest(report=report), timeout=self.timeout_sec
+            )
         )
         return resp.ack
 
     def send_heartbeat(self, current_round_id: int) -> control_pb2.SendHeartbeatResponse:
-        ts_ms = int(time.time() * 1000)
-        payload = canonical_heartbeat_payload(self.keypair.peer_id(), current_round_id, ts_ms)
-        sig = self.keypair.sign_domain(DOMAIN_HEARTBEAT, payload)
-        return self._control.SendHeartbeat(
-            control_pb2.SendHeartbeatRequest(
-                peer_id=self.keypair.peer_id(),
-                current_round_id=current_round_id,
-                timestamp_unix_ms=ts_ms,
-                peer_sig=sig,
-            ),
-            timeout=self.timeout_sec,
-        )
+        def _invoke(c, _t, _a):
+            ts_ms = int(time.time() * 1000)
+            payload = canonical_heartbeat_payload(self.keypair.peer_id(), current_round_id, ts_ms)
+            sig = self.keypair.sign_domain(DOMAIN_HEARTBEAT, payload)
+            return c.SendHeartbeat(
+                control_pb2.SendHeartbeatRequest(
+                    peer_id=self.keypair.peer_id(),
+                    current_round_id=current_round_id,
+                    timestamp_unix_ms=ts_ms,
+                    peer_sig=sig,
+                ),
+                timeout=self.timeout_sec,
+            )
+
+        return self._call(_invoke)
 
     def get_round_roster(self, round_id: int) -> control_pb2.GetRoundRosterResponse:
-        return self._control.GetRoundRoster(
-            control_pb2.GetRoundRosterRequest(round_id=round_id), timeout=self.timeout_sec
+        return self._call(
+            lambda c, _t, _a: c.GetRoundRoster(
+                control_pb2.GetRoundRosterRequest(round_id=round_id), timeout=self.timeout_sec
+            )
         )
 
     def get_tier_assignment(
         self, round_id: int, peer_id: str | None = None
     ) -> control_pb2.TierAssignment:
-        resp = self._control.GetTierAssignment(
-            control_pb2.GetTierAssignmentRequest(
-                round_id=round_id, peer_id=peer_id or self.keypair.peer_id()
-            ),
-            timeout=self.timeout_sec,
+        resp = self._call(
+            lambda c, _t, _a: c.GetTierAssignment(
+                control_pb2.GetTierAssignmentRequest(
+                    round_id=round_id, peer_id=peer_id or self.keypair.peer_id()
+                ),
+                timeout=self.timeout_sec,
+            )
         )
         return resp.assignment
 
     def request_lease(
         self, round_id: int, peer_id: str, expert_group_id: int = 0
     ) -> control_pb2.LeaseGrant:
-        resp = self._control.RequestLease(
-            control_pb2.RequestLeaseRequest(
-                lease_request=control_pb2.LeaseRequest(
-                    round_id=round_id,
-                    peer_id=peer_id,
-                    expert_group_id=expert_group_id,
-                    timestamp_unix_ms=int(time.time() * 1000),
-                )
-            ),
-            timeout=self.timeout_sec,
+        resp = self._call(
+            lambda c, _t, _a: c.RequestLease(
+                control_pb2.RequestLeaseRequest(
+                    lease_request=control_pb2.LeaseRequest(
+                        round_id=round_id,
+                        peer_id=peer_id,
+                        expert_group_id=expert_group_id,
+                        timestamp_unix_ms=int(time.time() * 1000),
+                    )
+                ),
+                timeout=self.timeout_sec,
+            )
         )
         return resp.lease_grant
 
     def commit_lease(self, req: control_pb2.CommitRequest) -> control_pb2.CommitAck:
-        resp = self._control.CommitLease(
-            control_pb2.CommitLeaseRequest(commit_request=req), timeout=self.timeout_sec
+        resp = self._call(
+            lambda c, _t, _a: c.CommitLease(
+                control_pb2.CommitLeaseRequest(commit_request=req), timeout=self.timeout_sec
+            )
         )
         return resp.commit_ack
 
     def report_fault(self, rep: control_pb2.FaultReport) -> control_pb2.FaultReportAck:
-        resp = self._control.ReportFault(
-            control_pb2.ReportFaultRequest(fault_report=rep), timeout=self.timeout_sec
+        resp = self._call(
+            lambda c, _t, _a: c.ReportFault(
+                control_pb2.ReportFaultRequest(fault_report=rep), timeout=self.timeout_sec
+            )
         )
         return resp.ack
 
     def submit_toploc_proof(self, proof: dataplane_pb2.TOPLOCProof) -> dataplane_pb2.TOPLOCProofAck:
-        resp = self._audit.SubmitTOPLOCProof(
-            dataplane_pb2.SubmitTOPLOCProofRequest(proof=proof), timeout=self.timeout_sec
+        resp = self._call(
+            lambda _c, _t, a: a.SubmitTOPLOCProof(
+                dataplane_pb2.SubmitTOPLOCProofRequest(proof=proof), timeout=self.timeout_sec
+            )
         )
         return resp.ack
 
     def poll_audit_challenges(self) -> list[dataplane_pb2.ReplayAuditChallenge]:
-        resp = self._audit.PollAuditChallenges(
-            dataplane_pb2.PollAuditChallengesRequest(auditor_peer_id=self.keypair.peer_id()),
-            timeout=self.timeout_sec,
+        resp = self._call(
+            lambda _c, _t, a: a.PollAuditChallenges(
+                dataplane_pb2.PollAuditChallengesRequest(auditor_peer_id=self.keypair.peer_id()),
+                timeout=self.timeout_sec,
+            )
         )
         return list(resp.challenges)
 
     def submit_replay_audit_verdict(
         self, verdict: dataplane_pb2.ReplayAuditVerdict
     ) -> dataplane_pb2.ReplayAuditVerdictAck:
-        resp = self._audit.SubmitReplayAuditVerdict(
-            dataplane_pb2.SubmitReplayAuditVerdictRequest(verdict=verdict),
-            timeout=self.timeout_sec,
+        resp = self._call(
+            lambda _c, _t, a: a.SubmitReplayAuditVerdict(
+                dataplane_pb2.SubmitReplayAuditVerdictRequest(verdict=verdict),
+                timeout=self.timeout_sec,
+            )
         )
         return resp.ack
 
@@ -310,9 +385,12 @@ class MeshDaemonUDSClient:
             timeout=max(self.timeout_sec, 60.0),
         )
 
-    def send_pipeline_tensor(self, frame: dataplane_pb2.PipelineFrame) -> dataplane_pb2.PipelineAck:
+    def send_pipeline_tensor(
+        self, frame: dataplane_pb2.PipelineFrame, timeout_sec: float | None = None
+    ) -> dataplane_pb2.PipelineAck:
+        t = 3.0 if timeout_sec is None else timeout_sec
         resp = self._stub.SendPipelineTensor(
-            dataplane_pb2.SendPipelineTensorRequest(frame=frame), timeout=self.timeout_sec
+            dataplane_pb2.SendPipelineTensorRequest(frame=frame), timeout=t
         )
         return resp.ack
 

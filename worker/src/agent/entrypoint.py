@@ -86,6 +86,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=float(os.environ.get("DMOE_GRACE_OVERRIDE_SEC", "0.0")),
     )
+    parser.add_argument(
+        "--step-delay-sec",
+        type=float,
+        default=float(os.environ.get("DMOE_STEP_DELAY_SEC", "0.0")),
+    )
+    parser.add_argument(
+        "--gossip-collect-sec",
+        type=float,
+        default=float(os.environ.get("DMOE_GOSSIP_COLLECT_SEC", "1.5")),
+    )
     parser.add_argument("--run-seconds", type=float, default=0.0)
     parser.add_argument("--max-rounds", type=int, default=0)
     parser.add_argument("--device", default=os.environ.get("DMOE_DEVICE", "cpu"))
@@ -124,6 +134,8 @@ def run_worker_daemon(args: argparse.Namespace) -> int:
         heartbeat_interval_sec=args.heartbeat_interval,
         round_duration_override_sec=args.round_duration_override,
         grace_override_sec=args.grace_override,
+        step_delay_sec=args.step_delay_sec,
+        gossip_collect_sec=args.gossip_collect_sec,
         run_seconds=args.run_seconds,
         max_rounds=args.max_rounds,
         device=args.device,

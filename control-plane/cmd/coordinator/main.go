@@ -20,7 +20,9 @@ import (
 	"github.com/dmoe/control-plane/internal/admission"
 	"github.com/dmoe/control-plane/internal/anchor"
 	"github.com/dmoe/control-plane/internal/crypto"
+	"github.com/dmoe/control-plane/internal/leases"
 	"github.com/dmoe/control-plane/internal/raftfsm"
+	"github.com/dmoe/control-plane/internal/reliability"
 	"github.com/dmoe/control-plane/internal/scheduler"
 	"github.com/dmoe/control-plane/internal/server"
 )
@@ -31,13 +33,19 @@ func main() {
 		clusterID         = flag.String("cluster-id", "dmoe-v1", "Cluster ID embedded in STHs")
 		raftAddr          = flag.String("raft-addr", "127.0.0.1:7001", "Raft TCP listen address")
 		grpcAddr          = flag.String("grpc-addr", "127.0.0.1:8001", "gRPC mTLS listen address")
+		simAdminAddr      = flag.String("sim-admin-addr", "", "Optional simulation admin/inspection HTTP address (disabled in production)")
 		dataDir           = flag.String("data-dir", "./data/coord-1", "BoltDB and snapshot directory")
 		bootstrapPeers    = flag.String("bootstrap-peers", "", "Comma-separated id=host:port list to bootstrap")
 		coordSeedFile     = flag.String("coord-seed-file", "", "Path to 0600 file containing 32-byte hex Ed25519 coordinator STH signing seed")
 		coordSeedHex      = flag.String("coord-seed-hex", "", "DEPRECATED (visible in /proc/cmdline): 32-byte hex Ed25519 coordinator seed")
 		mockDrand         = flag.Bool("mock-drand", false, "Use offline MockDrandBeacon verifier instead of real drand Quicknet BLS12-381")
 		mockDrandPubHex   = flag.String("drand-pubkey-hex", "", "32-byte hex MockDrandBeacon public key (only valid with --mock-drand)")
+		mockDrandSeedHex  = flag.String("mock-drand-seed-hex", "", "32-byte hex MockDrandBeacon seed for offline sim round reveals (only valid with --mock-drand)")
 		drandURL          = flag.String("drand-url", scheduler.DefaultQuicknetHTTPBase, "drand Quicknet HTTP API base URL")
+		leaseTTL          = flag.Duration("lease-ttl", leases.DefaultProductionTTL, "Micro-shard lease TTL")
+		probationRounds   = flag.Uint("probation-rounds", uint(reliability.DefaultConfig().ProbationRounds), "Clean rounds required to graduate from Tier 3 probation")
+		roundDurationSec  = flag.Uint("round-duration-sec", uint(scheduler.DefaultConfig().RoundDurationSec), "DyLU outer round duration in seconds")
+		graceDurationSec  = flag.Uint("grace-duration-sec", uint(scheduler.DefaultConfig().GraceDurationSec), "DyLU grace barrier duration in seconds")
 		requireASNLookup  = flag.Bool("require-asn-lookup", false, "Reject self-declared ASN/prefix if authoritative ASN lookup misses")
 		tsaURL            = flag.String("tsa-url", "", "RFC 3161 TSA URL (requires --tsa-cert-file unless --mock-tsa is set)")
 		tsaCertFile       = flag.String("tsa-cert-file", "", "PEM-encoded trusted RFC 3161 TSA X.509 certificate")
@@ -89,16 +97,30 @@ func main() {
 	}
 
 	var beaconVerifier scheduler.BeaconVerifier
+	var mockBeacon *scheduler.MockDrandBeacon
 	if *mockDrand {
-		if *mockDrandPubHex == "" {
-			log.Fatalf("--drand-pubkey-hex is required when --mock-drand is enabled")
+		if *mockDrandSeedHex != "" {
+			seed, decErr := hex.DecodeString(strings.TrimSpace(*mockDrandSeedHex))
+			if decErr != nil || len(seed) != crypto.SeedSize {
+				log.Fatalf("invalid --mock-drand-seed-hex (expected 32-byte hex)")
+			}
+			mockBeacon, err = scheduler.NewMockDrandBeacon(seed)
+			if err != nil {
+				log.Fatalf("init mock drand beacon: %v", err)
+			}
+			beaconVerifier = mockBeacon.Verifier()
+			log.Printf("drand verifier mode: OFFLINE MOCK (--mock-drand pubkey=%s)", hex.EncodeToString(mockBeacon.PublicKey()))
+		} else {
+			if *mockDrandPubHex == "" {
+				log.Fatalf("--drand-pubkey-hex or --mock-drand-seed-hex is required when --mock-drand is enabled")
+			}
+			pk, decErr := hex.DecodeString(strings.TrimSpace(*mockDrandPubHex))
+			if decErr != nil || len(pk) != crypto.PublicKeySize {
+				log.Fatalf("invalid --drand-pubkey-hex (expected 32-byte hex)")
+			}
+			beaconVerifier = &scheduler.MockDrandVerifier{PubKey: pk}
+			log.Printf("drand verifier mode: OFFLINE MOCK (--mock-drand)")
 		}
-		pk, decErr := hex.DecodeString(strings.TrimSpace(*mockDrandPubHex))
-		if decErr != nil || len(pk) != crypto.PublicKeySize {
-			log.Fatalf("invalid --drand-pubkey-hex (expected 32-byte hex)")
-		}
-		beaconVerifier = &scheduler.MockDrandVerifier{PubKey: pk}
-		log.Printf("drand verifier mode: OFFLINE MOCK (--mock-drand)")
 	} else {
 		qn, qErr := scheduler.NewQuicknetBeaconVerifier()
 		if qErr != nil {
@@ -122,6 +144,18 @@ func main() {
 
 	admCfg := admission.DefaultConfig()
 	admCfg.RequireASNLookup = *requireASNLookup
+	relCfg := reliability.DefaultConfig()
+	if *probationRounds > 0 {
+		relCfg.ProbationRounds = uint32(*probationRounds)
+	}
+	leaseCfg := leases.Config{LeaseTTL: *leaseTTL}
+	schedCfg := scheduler.DefaultConfig()
+	if *roundDurationSec > 0 {
+		schedCfg.RoundDurationSec = uint32(*roundDurationSec)
+	}
+	if *graceDurationSec > 0 {
+		schedCfg.GraceDurationSec = uint32(*graceDurationSec)
+	}
 
 	node, err := raftfsm.NewNode(raftfsm.NodeConfig{
 		NodeID:              *nodeID,
@@ -130,6 +164,9 @@ func main() {
 		DataDir:             *dataDir,
 		CoordinatorKey:      coordKey,
 		AdmissionConfig:     &admCfg,
+		ReliabilityConfig:   &relCfg,
+		LeaseConfig:         &leaseCfg,
+		SchedulerConfig:     &schedCfg,
 		BeaconVerifier:      beaconVerifier,
 		RaftServerTLSConfig: raftSrvTLS,
 		RaftClientTLSConfig: raftCliTLS,
@@ -180,6 +217,15 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	if *simAdminAddr != "" {
+		adminSrv := startSimAdminHTTP(*simAdminAddr, node, mockBeacon)
+		defer func() {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer shutCancel()
+			_ = adminSrv.Shutdown(shutCtx)
+		}()
+	}
 
 	if *mockTSA {
 		mTSA, tsaErr := anchor.StartMockTSA("127.0.0.1:0")

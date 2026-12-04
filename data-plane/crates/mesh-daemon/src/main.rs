@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use dmoe_common::crypto::KeyPair;
+use dmoe_common::proto::dmoe::dataplane::v1::SparseLoCoEnvelope;
 use dmoe_common::proto::dmoe::transparency::v1::SignedTreeHead;
 use iroh::EndpointAddr;
 use mesh_daemon::{MeshConfig, MeshNode};
@@ -81,6 +82,12 @@ async fn main() -> Result<()> {
         })
         .await?,
     );
+    if std::env::var("DMOE_STH_ONLY")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        node.set_sth_only_mode(true);
+    }
 
     let mut admin_bound = None::<String>;
     if let Ok(admin_addr) = std::env::var("DMOE_SIM_ADMIN_ADDR") {
@@ -129,7 +136,68 @@ async fn handle_sim_admin_cmd(node: &MeshNode, line: &str) -> Value {
             "iroh_id": node.iroh_id_string(),
             "endpoint_addr": node.endpoint_addr(),
             "training_halted": node.gossip_sth().is_training_halted(),
+            "sth_only_mode": node.gossip_sth().is_sth_only_mode(),
+            "gossip_bytes_sent": node.gossip_sth().gossip_bytes_sent(),
+            "gossip_bytes_recv": node.gossip_sth().gossip_bytes_recv(),
+            "sth_bytes_sent": node.gossip_sth().sth_bytes_sent(),
+            "sth_bytes_recv": node.gossip_sth().sth_bytes_recv(),
+            "delta_bytes_sent": node.gossip_sth().delta_bytes_sent(),
+            "delta_bytes_recv": node.gossip_sth().delta_bytes_recv(),
+            "envelopes_sent": node.gossip_sth().envelopes_sent(),
+            "envelopes_recv": node.gossip_sth().envelopes_recv(),
+            "envelopes_deduped": node.gossip_sth().envelopes_deduped(),
+            "pipeline_bytes_sent": node.pipeline_bus().bytes_sent(),
+            "pipeline_bytes_recv": node.pipeline_bus().bytes_recv(),
+            "pipeline_frames_sent": node.pipeline_bus().frames_sent(),
+            "pipeline_frames_recv": node.pipeline_bus().frames_recv(),
         }),
+        Some("set_sth_only_mode") => {
+            let enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            node.set_sth_only_mode(enabled);
+            json!({"ok": true, "sth_only_mode": enabled})
+        }
+        Some("set_delta_group_peers") => {
+            let eg_id = val
+                .get("expert_group_id")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let Some(addrs_val) = val.get("addrs") else {
+                return json!({"ok": false, "error": "missing addrs"});
+            };
+            match serde_json::from_value::<Vec<EndpointAddr>>(addrs_val.clone()) {
+                Ok(addrs) => {
+                    let count = addrs.len();
+                    node.set_delta_group_peers(eg_id, addrs).await;
+                    json!({"ok": true, "expert_group_id": eg_id, "peers": count})
+                }
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        Some("gossip_envelope") => {
+            let Some(env_hex) = val.get("envelope_hex").and_then(|v| v.as_str()) else {
+                return json!({"ok": false, "error": "missing envelope_hex"});
+            };
+            let deliver_local = val
+                .get("deliver_local")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let Ok(bytes) = hex::decode(env_hex) else {
+                return json!({"ok": false, "error": "invalid hex"});
+            };
+            let Ok(env) = SparseLoCoEnvelope::decode(bytes.as_slice()) else {
+                return json!({"ok": false, "error": "invalid SparseLoCoEnvelope protobuf"});
+            };
+            if deliver_local {
+                node.gossip_sth().publish_local_delta(env.clone());
+            }
+            match node.gossip_sth().gossip_delta(env).await {
+                Ok(peers_contacted) => json!({
+                    "ok": true,
+                    "peers_contacted": peers_contacted,
+                }),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
         Some("register_peer") => {
             let Some(addr_val) = val.get("addr") else {
                 return json!({"ok": false, "error": "missing addr"});

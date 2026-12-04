@@ -3,6 +3,7 @@
 //! cancellation on fail-fast pipeline abort.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
@@ -28,6 +29,10 @@ pub struct PipelineBus {
     active_conns: Arc<RwLock<HashMap<(u64, u32, EndpointId), Connection>>>,
     /// Authorized peer Iroh EndpointIds per `(round_id, pipeline_id)` to prevent spoofed frames/aborts.
     authorized_peers: Arc<RwLock<HashMap<(u64, u32), HashSet<EndpointId>>>>,
+    bytes_sent: Arc<AtomicU64>,
+    bytes_recv: Arc<AtomicU64>,
+    frames_sent: Arc<AtomicU64>,
+    frames_recv: Arc<AtomicU64>,
 }
 
 impl Default for PipelineBus {
@@ -44,7 +49,27 @@ impl PipelineBus {
             inbound_tx,
             active_conns: Arc::new(RwLock::new(HashMap::new())),
             authorized_peers: Arc::new(RwLock::new(HashMap::new())),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+            bytes_recv: Arc::new(AtomicU64::new(0)),
+            frames_sent: Arc::new(AtomicU64::new(0)),
+            frames_recv: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn bytes_sent(&self) -> u64 {
+        self.bytes_sent.load(Ordering::Relaxed)
+    }
+
+    pub fn bytes_recv(&self) -> u64 {
+        self.bytes_recv.load(Ordering::Relaxed)
+    }
+
+    pub fn frames_sent(&self) -> u64 {
+        self.frames_sent.load(Ordering::Relaxed)
+    }
+
+    pub fn frames_recv(&self) -> u64 {
+        self.frames_recv.load(Ordering::Relaxed)
     }
 
     /// Authorizes `peer_id` to send frames and abort signals for `(round_id, pipeline_id)`.
@@ -93,6 +118,9 @@ impl PipelineBus {
         if ack[0] != 1 {
             bail!("remote stage rejected pipeline frame (checksum or abort)");
         }
+        self.bytes_sent
+            .fetch_add((4 + encoded.len()) as u64, Ordering::Relaxed);
+        self.frames_sent.fetch_add(1, Ordering::Relaxed);
 
         if frame.abort_signal {
             self.abort_pipeline(frame.round_id, frame.pipeline_id).await;
@@ -211,6 +239,9 @@ impl PipelineBus {
             let p_id = frame.pipeline_id;
 
             let _ = self.inbound_tx.send(frame);
+            self.bytes_recv
+                .fetch_add((4 + payload.len()) as u64, Ordering::Relaxed);
+            self.frames_recv.fetch_add(1, Ordering::Relaxed);
             let _ = send.write_all(&[1u8]).await;
             let _ = send.finish();
 

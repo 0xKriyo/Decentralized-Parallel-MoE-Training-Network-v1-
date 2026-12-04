@@ -4,10 +4,11 @@
 
 pub mod merkle;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::hash::Hash;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,36 +36,48 @@ pub const ALPN: &[u8] = b"/dmoe/gossip-sth/1";
 
 const WIRE_TAG_ENVELOPE: u8 = 1;
 const WIRE_TAG_EQUIVOCATION: u8 = 2;
+const WIRE_TAG_STH: u8 = 3;
 const MAX_GOSSIP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_OBSERVED_STHS: usize = 4_096;
-const MAX_SEEN_ENVELOPES: usize = 10_000;
+const MAX_SEEN_ENVELOPES: usize = 4_096;
+const MAX_SEEN_STHS: usize = 4_096;
 const MAX_SEEN_ALERTS: usize = 1_024;
+const MAX_REBROADCAST_FANOUT: usize = 2;
+const DIRECT_GROUP_CLIQUE_THRESHOLD: usize = 4;
 const WIRE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Default)]
-struct BoundedKeySet {
-    set: HashSet<String>,
-    order: VecDeque<String>,
+/// Bounded LRU deduplication set keyed by cryptographic digest (e.g. BLAKE3 `[u8; 32]`).
+struct BoundedLruSet<K> {
+    set: HashSet<K>,
+    order: VecDeque<K>,
     cap: usize,
 }
 
-impl BoundedKeySet {
+impl<K: Eq + Hash + Clone> BoundedLruSet<K> {
     fn new(cap: usize) -> Self {
         Self {
-            set: HashSet::new(),
-            order: VecDeque::new(),
-            cap,
+            set: HashSet::with_capacity(cap.min(1024)),
+            order: VecDeque::with_capacity(cap.min(1024)),
+            cap: cap.max(1),
         }
     }
 
-    fn insert(&mut self, key: String) -> bool {
-        if !self.set.insert(key.clone()) {
+    /// Inserts `key` if unseen (returning `true`), or refreshes its LRU position if already seen (returning `false`).
+    fn insert_or_touch(&mut self, key: K) -> bool {
+        if self.set.contains(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
             return false;
         }
+        self.set.insert(key.clone());
         self.order.push_back(key);
         while self.order.len() > self.cap {
-            if let Some(old) = self.order.pop_front() {
-                self.set.remove(&old);
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
             }
         }
         true
@@ -79,18 +92,36 @@ pub type ConsistencyFetcher = Arc<
         + Sync,
 >;
 
-/// Pairwise Factored Gossip engine with piggybacked STH tracking and equivocation alerting.
+/// Pairwise Factored Gossip engine with strict BLAKE3 LRU deduplication, separate
+/// lightweight STH-only gossip (`WIRE_TAG_STH`) across all tiers, expert-group-scoped
+/// `SparseLoCoEnvelope` delta gossip (`WIRE_TAG_ENVELOPE`), and automatic signed
+/// `EquivocationProof` mesh alerts that halt honest nodes.
 #[derive(Clone)]
 pub struct GossipSth {
     endpoint: Endpoint,
     identity: Arc<KeyPair>,
     coord_pub_key: Arc<RwLock<Option<Vec<u8>>>>,
     known_peers: Arc<RwLock<Vec<EndpointAddr>>>,
+    /// Active Tier 1/2 peers scoped strictly per `expert_group_id` for SparseLoCo delta gossip.
+    delta_group_peers: Arc<RwLock<HashMap<u32, Vec<EndpointAddr>>>>,
+    /// When true (e.g. Tier 3 workers), this node participates in lightweight STH + Equivocation
+    /// gossip ONLY and never sends or re-broadcasts heavy `SparseLoCoEnvelope` weight deltas.
+    sth_only_mode: Arc<AtomicBool>,
     observed_sths: Arc<RwLock<BTreeMap<u64, SignedTreeHead>>>,
-    seen_envelopes: Arc<RwLock<BoundedKeySet>>,
-    seen_alerts: Arc<RwLock<BoundedKeySet>>,
+    seen_envelopes: Arc<RwLock<BoundedLruSet<[u8; 32]>>>,
+    seen_sths: Arc<RwLock<BoundedLruSet<[u8; 32]>>>,
+    seen_alerts: Arc<RwLock<BoundedLruSet<String>>>,
     consistency_fetcher: Arc<RwLock<Option<ConsistencyFetcher>>>,
     training_halted: Arc<AtomicBool>,
+    gossip_bytes_sent: Arc<AtomicU64>,
+    gossip_bytes_recv: Arc<AtomicU64>,
+    sth_bytes_sent: Arc<AtomicU64>,
+    sth_bytes_recv: Arc<AtomicU64>,
+    delta_bytes_sent: Arc<AtomicU64>,
+    delta_bytes_recv: Arc<AtomicU64>,
+    envelopes_sent: Arc<AtomicU64>,
+    envelopes_recv: Arc<AtomicU64>,
+    envelopes_deduped: Arc<AtomicU64>,
     delta_tx: broadcast::Sender<SparseLoCoEnvelope>,
     alert_tx: broadcast::Sender<EquivocationProof>,
 }
@@ -118,14 +149,94 @@ impl GossipSth {
             identity: Arc::new(identity),
             coord_pub_key: Arc::new(RwLock::new(coord_pub_key)),
             known_peers: Arc::new(RwLock::new(Vec::new())),
+            delta_group_peers: Arc::new(RwLock::new(HashMap::new())),
+            sth_only_mode: Arc::new(AtomicBool::new(false)),
             observed_sths: Arc::new(RwLock::new(BTreeMap::new())),
-            seen_envelopes: Arc::new(RwLock::new(BoundedKeySet::new(MAX_SEEN_ENVELOPES))),
-            seen_alerts: Arc::new(RwLock::new(BoundedKeySet::new(MAX_SEEN_ALERTS))),
+            seen_envelopes: Arc::new(RwLock::new(BoundedLruSet::new(MAX_SEEN_ENVELOPES))),
+            seen_sths: Arc::new(RwLock::new(BoundedLruSet::new(MAX_SEEN_STHS))),
+            seen_alerts: Arc::new(RwLock::new(BoundedLruSet::new(MAX_SEEN_ALERTS))),
             consistency_fetcher: Arc::new(RwLock::new(None)),
             training_halted: Arc::new(AtomicBool::new(false)),
+            gossip_bytes_sent: Arc::new(AtomicU64::new(0)),
+            gossip_bytes_recv: Arc::new(AtomicU64::new(0)),
+            sth_bytes_sent: Arc::new(AtomicU64::new(0)),
+            sth_bytes_recv: Arc::new(AtomicU64::new(0)),
+            delta_bytes_sent: Arc::new(AtomicU64::new(0)),
+            delta_bytes_recv: Arc::new(AtomicU64::new(0)),
+            envelopes_sent: Arc::new(AtomicU64::new(0)),
+            envelopes_recv: Arc::new(AtomicU64::new(0)),
+            envelopes_deduped: Arc::new(AtomicU64::new(0)),
             delta_tx,
             alert_tx,
         }
+    }
+
+    /// Configures the active Tier 1/2 peers belonging to `expert_group_id` for scoped delta gossip.
+    pub async fn set_delta_group_peers(&self, expert_group_id: u32, peers: Vec<EndpointAddr>) {
+        let self_id = self.endpoint.id();
+        let filtered: Vec<EndpointAddr> = peers
+            .into_iter()
+            .filter(|p| p.id != self_id)
+            .collect();
+        self.delta_group_peers
+            .write()
+            .await
+            .insert(expert_group_id, filtered);
+    }
+
+    /// Enables or disables STH-only mode (used by Tier 3 workers to prevent weight-delta traffic).
+    pub fn set_sth_only_mode(&self, enabled: bool) {
+        self.sth_only_mode.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn is_sth_only_mode(&self) -> bool {
+        self.sth_only_mode.load(Ordering::SeqCst)
+    }
+
+    /// Returns total real QUIC wire bytes successfully sent by this gossip node.
+    pub fn gossip_bytes_sent(&self) -> u64 {
+        self.gossip_bytes_sent.load(Ordering::Relaxed)
+    }
+
+    /// Returns total real QUIC wire bytes received by this gossip node.
+    pub fn gossip_bytes_recv(&self) -> u64 {
+        self.gossip_bytes_recv.load(Ordering::Relaxed)
+    }
+
+    pub fn sth_bytes_sent(&self) -> u64 {
+        self.sth_bytes_sent.load(Ordering::Relaxed)
+    }
+
+    pub fn sth_bytes_recv(&self) -> u64 {
+        self.sth_bytes_recv.load(Ordering::Relaxed)
+    }
+
+    pub fn delta_bytes_sent(&self) -> u64 {
+        self.delta_bytes_sent.load(Ordering::Relaxed)
+    }
+
+    pub fn delta_bytes_recv(&self) -> u64 {
+        self.delta_bytes_recv.load(Ordering::Relaxed)
+    }
+
+    /// Returns count of SparseLoCo envelopes published by this node.
+    pub fn envelopes_sent(&self) -> u64 {
+        self.envelopes_sent.load(Ordering::Relaxed)
+    }
+
+    /// Returns count of distinct SparseLoCo envelopes received by this node over QUIC.
+    pub fn envelopes_recv(&self) -> u64 {
+        self.envelopes_recv.load(Ordering::Relaxed)
+    }
+
+    /// Returns count of duplicate SparseLoCo envelopes dropped by BLAKE3 LRU deduplication.
+    pub fn envelopes_deduped(&self) -> u64 {
+        self.envelopes_deduped.load(Ordering::Relaxed)
+    }
+
+    /// Delivers an envelope directly to local `SubscribeDeltas` subscribers (used for sim injection).
+    pub fn publish_local_delta(&self, envelope: SparseLoCoEnvelope) {
+        let _ = self.delta_tx.send(envelope);
     }
 
     /// Sets or updates the trusted coordinator Ed25519 public key used to verify STHs.
@@ -278,21 +389,66 @@ impl GossipSth {
         Ok(None)
     }
 
-    /// Publishes a `SparseLoCoEnvelope` to peers over QUIC using pairwise Factored Gossip,
-    /// piggybacking our latest `SignedTreeHead` if not already set on the envelope.
+    /// Publishes a lightweight `SignedTreeHead` (`WIRE_TAG_STH`, ~180 bytes) across all tiers
+    /// with strict BLAKE3 LRU deduplication so Tier 3 observes STHs without ever touching weight deltas.
+    pub async fn gossip_sth(&self, sth: SignedTreeHead) -> Result<u32> {
+        let _ = self.observe_sth(sth.clone()).await;
+        let encoded = sth.encode_to_vec();
+        let digest = *blake3::hash(&encoded).as_bytes();
+        {
+            let mut seen = self.seen_sths.write().await;
+            if !seen.insert_or_touch(digest) {
+                return Ok(0);
+            }
+        }
+        let wire = Arc::new(encode_wire(WIRE_TAG_STH, &encoded));
+        let peers = self.known_peers.read().await.clone();
+        Ok(self.fanout_wire_concurrent(peers, None, WIRE_TAG_STH, wire).await)
+    }
+
+    /// Publishes a `SparseLoCoEnvelope` strictly to active Tier 1/2 peers in the same
+    /// `expert_group_id`, while gossiping the lightweight `SignedTreeHead` separately across all tiers.
     pub async fn gossip_delta(&self, mut envelope: SparseLoCoEnvelope) -> Result<u32> {
         if envelope.latest_sth.is_none() {
             envelope.latest_sth = self.latest_sth().await;
-        } else if let Some(sth) = envelope.latest_sth.clone() {
-            let _ = self.observe_sth(sth).await;
+        }
+        if let Some(sth) = envelope.latest_sth.clone() {
+            let _ = self.gossip_sth(sth).await;
+        }
+        if self.sth_only_mode.load(Ordering::SeqCst) {
+            return Ok(0);
         }
 
-        let key = envelope_dedup_key(&envelope);
-        self.seen_envelopes.write().await.insert(key);
+        let encoded = envelope.encode_to_vec();
+        let digest = *blake3::hash(&encoded).as_bytes();
+        {
+            let mut seen = self.seen_envelopes.write().await;
+            if !seen.insert_or_touch(digest) {
+                self.envelopes_deduped.fetch_add(1, Ordering::Relaxed);
+                return Ok(0);
+            }
+        }
 
-        let wire = Arc::new(encode_wire(WIRE_TAG_ENVELOPE, &envelope.encode_to_vec()));
-        let peers = self.known_peers.read().await.clone();
-        Ok(self.fanout_wire_concurrent(peers, None, wire).await)
+        let targets = {
+            let groups = self.delta_group_peers.read().await;
+            if let Some(group_peers) = groups.get(&envelope.expert_group_id) {
+                group_peers.clone()
+            } else if groups.is_empty() {
+                // Backwards-compatible fallback when expert-group scoping is not configured (e.g. unit tests).
+                self.known_peers.read().await.clone()
+            } else {
+                Vec::new()
+            }
+        };
+        if targets.is_empty() {
+            return Ok(0);
+        }
+
+        let wire = Arc::new(encode_wire(WIRE_TAG_ENVELOPE, &encoded));
+        self.envelopes_sent.fetch_add(1, Ordering::Relaxed);
+        Ok(self
+            .fanout_wire_concurrent(targets, None, WIRE_TAG_ENVELOPE, wire)
+            .await)
     }
 
     /// Halts local training, notifies local subscribers, and concurrently floods the signed
@@ -305,7 +461,7 @@ impl GossipSth {
         let alert_key = equivocation_dedup_key(&proof);
         {
             let mut seen = self.seen_alerts.write().await;
-            if !seen.insert(alert_key) {
+            if !seen.insert_or_touch(alert_key) {
                 return;
             }
         }
@@ -319,13 +475,16 @@ impl GossipSth {
 
         let wire = Arc::new(encode_wire(WIRE_TAG_EQUIVOCATION, &proof.encode_to_vec()));
         let peers = self.known_peers.read().await.clone();
-        let _ = self.fanout_wire_concurrent(peers, exclude_peer, wire).await;
+        let _ = self
+            .fanout_wire_concurrent(peers, exclude_peer, WIRE_TAG_EQUIVOCATION, wire)
+            .await;
     }
 
     async fn fanout_wire_concurrent(
         &self,
         peers: Vec<EndpointAddr>,
         exclude_peer: Option<EndpointId>,
+        tag: u8,
         wire: Arc<Vec<u8>>,
     ) -> u32 {
         let mut join_set = JoinSet::new();
@@ -349,28 +508,86 @@ impl GossipSth {
         while let Some(res) = join_set.join_next().await {
             if matches!(res, Ok(true)) {
                 contacted += 1;
+                let nbytes = wire.len() as u64;
+                self.gossip_bytes_sent.fetch_add(nbytes, Ordering::Relaxed);
+                match tag {
+                    WIRE_TAG_ENVELOPE => {
+                        self.delta_bytes_sent.fetch_add(nbytes, Ordering::Relaxed);
+                    }
+                    WIRE_TAG_STH | WIRE_TAG_EQUIVOCATION => {
+                        self.sth_bytes_sent.fetch_add(nbytes, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
             }
         }
         contacted
     }
 
-    async fn handle_incoming_envelope(&self, envelope: SparseLoCoEnvelope, sender_id: EndpointId) {
-        // Always inspect the piggybacked SignedTreeHead FIRST before deduplicating!
+    async fn handle_incoming_sth(&self, raw_bytes: Vec<u8>, sender_id: EndpointId) {
+        let digest = *blake3::hash(&raw_bytes).as_bytes();
+        {
+            let mut seen = self.seen_sths.write().await;
+            if !seen.insert_or_touch(digest) {
+                return;
+            }
+        }
+        let Ok(sth) = SignedTreeHead::decode(raw_bytes.as_slice()) else {
+            debug!("invalid SignedTreeHead protobuf on WIRE_TAG_STH");
+            return;
+        };
+        if let Err(e) = self.observe_sth(sth).await {
+            warn!(error = %e, "ignoring invalid SignedTreeHead on WIRE_TAG_STH");
+            return;
+        }
+        // Bounded fanout (at most 2 peers) so STH gossip converges quickly without O(N^2) storms.
+        let peers: Vec<EndpointAddr> = self
+            .known_peers
+            .read()
+            .await
+            .iter()
+            .filter(|p| p.id != sender_id)
+            .take(MAX_REBROADCAST_FANOUT)
+            .cloned()
+            .collect();
+        if !peers.is_empty() {
+            let wire = Arc::new(encode_wire(WIRE_TAG_STH, &raw_bytes));
+            let _ = self
+                .fanout_wire_concurrent(peers, Some(sender_id), WIRE_TAG_STH, wire)
+                .await;
+        }
+    }
+
+    async fn handle_incoming_envelope(&self, raw_bytes: Vec<u8>, sender_id: EndpointId) {
+        // Strict BLAKE3 LRU deduplication BEFORE decoding or re-broadcasting!
+        let digest = *blake3::hash(&raw_bytes).as_bytes();
+        {
+            let mut seen = self.seen_envelopes.write().await;
+            if !seen.insert_or_touch(digest) {
+                self.envelopes_deduped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+
+        let Ok(envelope) = SparseLoCoEnvelope::decode(raw_bytes.as_slice()) else {
+            debug!("invalid SparseLoCoEnvelope protobuf");
+            return;
+        };
+
+        // Always inspect any piggybacked SignedTreeHead for equivocation safety.
         if let Some(sth) = envelope.latest_sth.clone() {
             if let Err(e) = self.observe_sth(sth).await {
                 warn!(error = %e, "ignoring invalid piggybacked STH on gossip envelope");
             }
         }
 
-        let key = envelope_dedup_key(&envelope);
-        {
-            let mut seen = self.seen_envelopes.write().await;
-            if !seen.insert(key) {
-                return;
-            }
+        // Tier 3 STH-only nodes NEVER retain or re-broadcast heavy weight deltas.
+        if self.sth_only_mode.load(Ordering::SeqCst) {
+            return;
         }
 
         let _ = self.delta_tx.send(envelope.clone());
+        self.envelopes_recv.fetch_add(1, Ordering::Relaxed);
 
         // Prevent unauthenticated gossip amplification: only rebroadcast envelopes carrying
         // a valid Ed25519 sender signature over the canonical envelope digest.
@@ -382,12 +599,43 @@ impl GossipSth {
             return;
         }
 
-        // Forward once in Factored Gossip (excluding the sender) so 2-hop topologies still converge.
-        let wire = Arc::new(encode_wire(WIRE_TAG_ENVELOPE, &envelope.encode_to_vec()));
-        let peers = self.known_peers.read().await.clone();
-        let _ = self
-            .fanout_wire_concurrent(peers, Some(sender_id), wire)
-            .await;
+        // Scope delta forwarding strictly to active Tier 1/2 peers in the SAME expert_group_id.
+        // Direct-clique expert groups (size <= 4) receive 1-hop direct delivery from the origin
+        // and need ZERO redundant storm re-broadcasts; larger groups forward with bounded fanout <= 2.
+        let forward_targets = {
+            let groups = self.delta_group_peers.read().await;
+            if let Some(group_peers) = groups.get(&envelope.expert_group_id) {
+                if group_peers.len() < DIRECT_GROUP_CLIQUE_THRESHOLD {
+                    Vec::new()
+                } else {
+                    group_peers
+                        .iter()
+                        .filter(|p| p.id != sender_id)
+                        .take(MAX_REBROADCAST_FANOUT)
+                        .cloned()
+                        .collect()
+                }
+            } else if groups.is_empty() {
+                let all = self.known_peers.read().await;
+                if all.len() < DIRECT_GROUP_CLIQUE_THRESHOLD {
+                    Vec::new()
+                } else {
+                    all.iter()
+                        .filter(|p| p.id != sender_id)
+                        .take(MAX_REBROADCAST_FANOUT)
+                        .cloned()
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        if !forward_targets.is_empty() {
+            let wire = Arc::new(encode_wire(WIRE_TAG_ENVELOPE, &raw_bytes));
+            let _ = self
+                .fanout_wire_concurrent(forward_targets, Some(sender_id), WIRE_TAG_ENVELOPE, wire)
+                .await;
+        }
     }
 
     async fn handle_incoming_equivocation(
@@ -470,20 +718,29 @@ impl GossipSth {
             if recv.read_exact(&mut body).await.is_err() {
                 break;
             }
+            let nbytes = (5 + body.len()) as u64;
+            self.gossip_bytes_recv.fetch_add(nbytes, Ordering::Relaxed);
+            match tag {
+                WIRE_TAG_ENVELOPE => {
+                    self.delta_bytes_recv.fetch_add(nbytes, Ordering::Relaxed);
+                }
+                WIRE_TAG_STH | WIRE_TAG_EQUIVOCATION => {
+                    self.sth_bytes_recv.fetch_add(nbytes, Ordering::Relaxed);
+                }
+                _ => {}
+            }
             let _ = send.write_all(&[1u8]).await;
             let _ = send.finish();
 
             let this = self.clone();
             tokio::spawn(async move {
                 match tag {
-                    WIRE_TAG_ENVELOPE => match SparseLoCoEnvelope::decode(body.as_slice()) {
-                        Ok(env) => this.handle_incoming_envelope(env, remote_id).await,
-                        Err(e) => debug!(error = %e, "invalid SparseLoCoEnvelope protobuf"),
-                    },
+                    WIRE_TAG_ENVELOPE => this.handle_incoming_envelope(body, remote_id).await,
                     WIRE_TAG_EQUIVOCATION => match EquivocationProof::decode(body.as_slice()) {
                         Ok(eq) => this.handle_incoming_equivocation(eq, remote_id).await,
                         Err(e) => debug!(error = %e, "invalid EquivocationProof protobuf"),
                     },
+                    WIRE_TAG_STH => this.handle_incoming_sth(body, remote_id).await,
                     other => debug!(tag = other, "unknown gossip-sth wire tag"),
                 }
             });
@@ -585,13 +842,6 @@ fn verify_envelope_signature(env: &SparseLoCoEnvelope) -> bool {
         DOMAIN_SPARSELOCO_ENVELOPE,
         &digest,
         &env.sender_sig,
-    )
-}
-
-fn envelope_dedup_key(env: &SparseLoCoEnvelope) -> String {
-    format!(
-        "{}:{}:{}:{}",
-        env.round_id, env.expert_group_id, env.sender_peer_id, env.created_unix_ms
     )
 }
 

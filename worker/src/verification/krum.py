@@ -11,6 +11,7 @@ import torch
 from proto import dataplane_pb2
 from training.sparseloco import (
     OuterMergeResult,
+    clip_outer_pseudo_gradient,
     decompress_chunks,
     verify_envelope_and_manifest,
 )
@@ -179,11 +180,13 @@ class ByzantineOuterMerger:
         outer_momentum: float = 0.9,
         num_byzantine: int = 1,
         trim_count: int = 1,
+        max_outer_delta_norm: float = 5.0,
     ) -> None:
         self.outer_lr = outer_lr
         self.outer_momentum = outer_momentum
         self.num_byzantine = num_byzantine
         self.trim_count = trim_count
+        self.max_outer_delta_norm = max_outer_delta_norm
         self.master_weights: dict[str, torch.Tensor] = {
             k: v.detach().to(device="cpu", dtype=torch.float32).clone()
             for k, v in initial_master_weights.items()
@@ -279,6 +282,8 @@ class ByzantineOuterMerger:
             trim_count=self.trim_count,
         )
 
+        raw_norm, clipped_norm = clip_outer_pseudo_gradient(avg_delta, self.max_outer_delta_norm)
+
         # Standardized FP32 outer Nesterov momentum update
         with torch.no_grad():
             for name, master in self.master_weights.items():
@@ -302,6 +307,8 @@ class ByzantineOuterMerger:
                 peer_weights=peer_weights,
                 peer_tokens=peer_tokens,
                 total_tokens=total_tokens,
+                raw_outer_norm=raw_norm,
+                clipped_outer_norm=clipped_norm,
             ),
             accepted_peer_ids=accepted_ids,
             rejected_peer_ids=rejected_ids,

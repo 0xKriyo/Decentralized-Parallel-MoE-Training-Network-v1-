@@ -1,7 +1,7 @@
 # End-to-End Chaos & Live tc/netem Simulation Harness (Phase 8 / Phase 9)
 # Launches:
 #   - 1 `pki-init` one-shot container provisioning a shared TLS 1.3 mTLS CA,
-#     coordinator server/Raft certs, and 12 Ed25519-bound worker client certs
+#     coordinator server/Raft certs, and Ed25519-bound worker/test client certs
 #   - 3 Raft coordinator nodes (mTLS gRPC + mTLS Raft + shared Ed25519 signing seed)
 #   - 12 simulated PCs (3 Tier 1, 5 Tier 2 across 5 ASNs, 4 Tier 3), EACH paired with
 #     a dedicated Rust `mesh-daemon` sidecar sharing an IPC socket/checkpoint volume
@@ -11,6 +11,7 @@
 #     (150/50/15 Mbps upload, 20/20/70 ms RTT, 5/8/15 ms jitter) to every PC namespace
 
 x-coord-common: &coord-common
+  image: dmoe-sim-coord:local
   build:
     context: ../control-plane
     dockerfile: Dockerfile
@@ -23,6 +24,7 @@ x-coord-common: &coord-common
       condition: service_completed_successfully
 
 x-mesh-common: &mesh-common
+  image: dmoe-sim-mesh:local
   build:
     context: ../data-plane
     dockerfile: Dockerfile
@@ -39,6 +41,7 @@ x-mesh-common: &mesh-common
     DMOE_ENABLE_RELAY: "0"
 
 x-worker-common: &worker-common
+  image: dmoe-sim-worker:local
   build:
     context: ../worker
     dockerfile: Dockerfile.rootless
@@ -52,9 +55,21 @@ x-worker-common: &worker-common
     - no-new-privileges:true
   pids_limit: 128
 
+x-worker-env-base: &worker-env-base
+  DMOE_COORDINATOR_ADDR: "coord-1:8001,coord-2:8002,coord-3:8003"
+  DMOE_COORDINATOR_SERVER_NAME: "coord-1"
+  DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+  DMOE_MESH_UDS: /run/dmoe/mesh.sock
+  DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
+  DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+  DMOE_MOCK_DRAND_PUBKEY_HEX: "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+  DMOE_HEARTBEAT_INTERVAL_SEC: "0.35"
+  DMOE_GOSSIP_COLLECT_SEC: "2.5"
+
 services:
   # --- Cluster mTLS PKI & Worker Identity Provisioner (one-shot init) ---
   pki-init:
+    image: dmoe-sim-coord:local
     build:
       context: ../control-plane
       dockerfile: Dockerfile
@@ -65,6 +80,7 @@ services:
       - --org=dmoe-sim-v1
       - --coord-hosts=coord-1,coord-2,coord-3,localhost
       - --coord-seed-hex=9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60
+      - --workers=tier1-pc-1,tier1-pc-2,tier1-pc-3,tier2-pc-1,tier2-pc-2,tier2-pc-3,tier2-pc-4,tier2-pc-5,tier3-pc-1,tier3-pc-2,tier3-pc-3,tier3-pc-4,admin-client,sybil-pc-1,sybil-pc-2,sybil-pc-3,sybil-pc-4,byz-loud,byz-stealth
     volumes:
       - cluster-pki:/etc/dmoe-pki
     restart: "no"
@@ -77,9 +93,16 @@ services:
       - --cluster-id=dmoe-sim-v1
       - --raft-addr=0.0.0.0:7001
       - --grpc-addr=0.0.0.0:8001
+      - --sim-admin-addr=0.0.0.0:8101
       - --data-dir=/var/lib/dmoe-coord/coord-1
       - --bootstrap-peers=coord-1=coord-1:7001,coord-2=coord-2:7002,coord-3=coord-3:7003
       - --coord-seed-file=/etc/dmoe-pki/coord_seed.hex
+      - --mock-drand
+      - --mock-drand-seed-hex=4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb
+      - --lease-ttl=2.5s
+      - --probation-rounds=1
+      - --round-duration-sec=10
+      - --grace-duration-sec=2
       - --tls-ca=/etc/dmoe-pki/ca.pem
       - --tls-cert=/etc/dmoe-pki/coord.pem
       - --tls-key=/etc/dmoe-pki/coord.key
@@ -97,8 +120,15 @@ services:
       - --cluster-id=dmoe-sim-v1
       - --raft-addr=0.0.0.0:7002
       - --grpc-addr=0.0.0.0:8002
+      - --sim-admin-addr=0.0.0.0:8102
       - --data-dir=/var/lib/dmoe-coord/coord-2
       - --coord-seed-file=/etc/dmoe-pki/coord_seed.hex
+      - --mock-drand
+      - --mock-drand-seed-hex=4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb
+      - --lease-ttl=2.5s
+      - --probation-rounds=1
+      - --round-duration-sec=10
+      - --grace-duration-sec=2
       - --tls-ca=/etc/dmoe-pki/ca.pem
       - --tls-cert=/etc/dmoe-pki/coord.pem
       - --tls-key=/etc/dmoe-pki/coord.key
@@ -114,8 +144,15 @@ services:
       - --cluster-id=dmoe-sim-v1
       - --raft-addr=0.0.0.0:7003
       - --grpc-addr=0.0.0.0:8003
+      - --sim-admin-addr=0.0.0.0:8103
       - --data-dir=/var/lib/dmoe-coord/coord-3
       - --coord-seed-file=/etc/dmoe-pki/coord_seed.hex
+      - --mock-drand
+      - --mock-drand-seed-hex=4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb
+      - --lease-ttl=2.5s
+      - --probation-rounds=1
+      - --round-duration-sec=10
+      - --grace-duration-sec=2
       - --tls-ca=/etc/dmoe-pki/ca.pem
       - --tls-cert=/etc/dmoe-pki/coord.pem
       - --tls-key=/etc/dmoe-pki/coord.key
@@ -140,15 +177,10 @@ services:
     mem_limit: 2g
     memswap_limit: 2g
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier1-pc-1/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier1-pc-1/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier1-pc-1/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier1
       DMOE_ASN: "65101"
       DMOE_IP_PREFIX: "198.51.101.0/24"
@@ -156,6 +188,7 @@ services:
       DMOE_UPLOAD_MBPS: "150"
       DMOE_RTT_MS: "20"
       DMOE_JITTER_MS: "5"
+      DMOE_STEP_DELAY_SEC: "0.08"
 
   tier1-pc-2-mesh:
     <<: *mesh-common
@@ -172,15 +205,10 @@ services:
     mem_limit: 2g
     memswap_limit: 2g
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier1-pc-2/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier1-pc-2/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier1-pc-2/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier1
       DMOE_ASN: "65102"
       DMOE_IP_PREFIX: "198.51.102.0/24"
@@ -188,6 +216,7 @@ services:
       DMOE_UPLOAD_MBPS: "150"
       DMOE_RTT_MS: "20"
       DMOE_JITTER_MS: "5"
+      DMOE_STEP_DELAY_SEC: "0.70"
 
   tier1-pc-3-mesh:
     <<: *mesh-common
@@ -204,15 +233,10 @@ services:
     mem_limit: 2g
     memswap_limit: 2g
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier1-pc-3/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier1-pc-3/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier1-pc-3/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier1
       DMOE_ASN: "65103"
       DMOE_IP_PREFIX: "198.51.103.0/24"
@@ -220,6 +244,7 @@ services:
       DMOE_UPLOAD_MBPS: "150"
       DMOE_RTT_MS: "20"
       DMOE_JITTER_MS: "5"
+      DMOE_STEP_DELAY_SEC: "0.12"
 
   # --- Tier 2 Simulated PCs across 5 Distinct ASNs (50 Mbps up, 20 ms RTT, 8 ms jitter) ---
   tier2-pc-1-mesh:
@@ -237,15 +262,10 @@ services:
     mem_limit: 1536m
     memswap_limit: 1536m
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier2-pc-1/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier2-pc-1/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier2-pc-1/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier2
       DMOE_ASN: "64601"
       DMOE_IP_PREFIX: "203.0.101.0/24"
@@ -255,6 +275,7 @@ services:
       DMOE_JITTER_MS: "8"
       DMOE_VRAM_MB: "12288"
       DMOE_SYSTEM_RAM_MB: "32768"
+      DMOE_BENCH_LATENCY_MS: "100"
 
   tier2-pc-2-mesh:
     <<: *mesh-common
@@ -271,15 +292,10 @@ services:
     mem_limit: 1536m
     memswap_limit: 1536m
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier2-pc-2/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier2-pc-2/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier2-pc-2/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier2
       DMOE_ASN: "64602"
       DMOE_IP_PREFIX: "203.0.102.0/24"
@@ -289,6 +305,7 @@ services:
       DMOE_JITTER_MS: "8"
       DMOE_VRAM_MB: "12288"
       DMOE_SYSTEM_RAM_MB: "32768"
+      DMOE_BENCH_LATENCY_MS: "100"
 
   tier2-pc-3-mesh:
     <<: *mesh-common
@@ -305,15 +322,10 @@ services:
     mem_limit: 1536m
     memswap_limit: 1536m
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier2-pc-3/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier2-pc-3/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier2-pc-3/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier2
       DMOE_ASN: "64603"
       DMOE_IP_PREFIX: "203.0.103.0/24"
@@ -323,6 +335,7 @@ services:
       DMOE_JITTER_MS: "8"
       DMOE_VRAM_MB: "12288"
       DMOE_SYSTEM_RAM_MB: "32768"
+      DMOE_BENCH_LATENCY_MS: "100"
 
   tier2-pc-4-mesh:
     <<: *mesh-common
@@ -339,15 +352,10 @@ services:
     mem_limit: 1536m
     memswap_limit: 1536m
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier2-pc-4/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier2-pc-4/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier2-pc-4/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier2
       DMOE_ASN: "64604"
       DMOE_IP_PREFIX: "203.0.104.0/24"
@@ -357,6 +365,7 @@ services:
       DMOE_JITTER_MS: "8"
       DMOE_VRAM_MB: "12288"
       DMOE_SYSTEM_RAM_MB: "32768"
+      DMOE_BENCH_LATENCY_MS: "100"
 
   tier2-pc-5-mesh:
     <<: *mesh-common
@@ -373,15 +382,10 @@ services:
     mem_limit: 1536m
     memswap_limit: 1536m
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier2-pc-5/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier2-pc-5/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier2-pc-5/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier2
       DMOE_ASN: "64605"
       DMOE_IP_PREFIX: "203.0.105.0/24"
@@ -391,10 +395,14 @@ services:
       DMOE_JITTER_MS: "8"
       DMOE_VRAM_MB: "12288"
       DMOE_SYSTEM_RAM_MB: "32768"
+      DMOE_BENCH_LATENCY_MS: "100"
 
-  # --- Tier 3 Simulated PCs (15 Mbps up, 70 ms RTT, 15 ms jitter) ---
+  # --- Tier 3 Simulated PCs (15 Mbps up, 70 ms RTT, 15 ms jitter; STH-only gossip) ---
   tier3-pc-1-mesh:
     <<: *mesh-common
+    environment:
+      <<: *mesh-env
+      DMOE_STH_ONLY: "1"
     volumes: [tier3-pc-1-ipc:/run/dmoe]
   tier3-pc-1:
     <<: *worker-common
@@ -408,15 +416,10 @@ services:
     mem_limit: 768m
     memswap_limit: 768m
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier3-pc-1/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier3-pc-1/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier3-pc-1/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier3
       DMOE_ASN: "64701"
       DMOE_IP_PREFIX: "192.0.2.0/24"
@@ -429,6 +432,9 @@ services:
 
   tier3-pc-2-mesh:
     <<: *mesh-common
+    environment:
+      <<: *mesh-env
+      DMOE_STH_ONLY: "1"
     volumes: [tier3-pc-2-ipc:/run/dmoe]
   tier3-pc-2:
     <<: *worker-common
@@ -442,15 +448,10 @@ services:
     mem_limit: 768m
     memswap_limit: 768m
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier3-pc-2/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier3-pc-2/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier3-pc-2/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier3
       DMOE_ASN: "64702"
       DMOE_IP_PREFIX: "192.0.3.0/24"
@@ -463,6 +464,9 @@ services:
 
   tier3-pc-3-mesh:
     <<: *mesh-common
+    environment:
+      <<: *mesh-env
+      DMOE_STH_ONLY: "1"
     volumes: [tier3-pc-3-ipc:/run/dmoe]
   tier3-pc-3:
     <<: *worker-common
@@ -476,15 +480,10 @@ services:
     mem_limit: 768m
     memswap_limit: 768m
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier3-pc-3/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier3-pc-3/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier3-pc-3/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier3
       DMOE_ASN: "64703"
       DMOE_IP_PREFIX: "192.0.4.0/24"
@@ -497,6 +496,9 @@ services:
 
   tier3-pc-4-mesh:
     <<: *mesh-common
+    environment:
+      <<: *mesh-env
+      DMOE_STH_ONLY: "1"
     volumes: [tier3-pc-4-ipc:/run/dmoe]
   tier3-pc-4:
     <<: *worker-common
@@ -510,15 +512,10 @@ services:
     mem_limit: 768m
     memswap_limit: 768m
     environment:
-      DMOE_COORDINATOR_ADDR: coord-1:8001
-      DMOE_COORDINATOR_SERVER_NAME: coord-1
-      DMOE_TLS_CA: /etc/dmoe-pki/ca.pem
+      <<: *worker-env-base
       DMOE_TLS_CERT: /etc/dmoe-pki/workers/tier3-pc-4/cert.pem
       DMOE_TLS_KEY: /etc/dmoe-pki/workers/tier3-pc-4/key.pem
       DMOE_WORKER_SEED_FILE: /etc/dmoe-pki/workers/tier3-pc-4/seed.hex
-      DMOE_MESH_UDS: /run/dmoe/mesh.sock
-      DMOE_CHECKPOINT_DIR: /run/dmoe/checkpoints
-      DMOE_COORD_PUBKEY_HEX: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
       DMOE_TIER: tier3
       DMOE_ASN: "64704"
       DMOE_IP_PREFIX: "192.0.5.0/24"
@@ -531,6 +528,7 @@ services:
 
   # --- Privileged tc/netem Helper Container (applies REAL asymmetric upload/RTT/jitter to all 12 PCs) ---
   netem-init:
+    image: dmoe-sim-netem:local
     build:
       context: ./netem
       dockerfile: Dockerfile.netem

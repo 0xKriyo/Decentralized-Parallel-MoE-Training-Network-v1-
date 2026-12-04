@@ -5,6 +5,7 @@ Tier 2 pipelining (Phase 5) and scales from tiny CI configs to billion-parameter
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -51,6 +52,23 @@ class MoEConfig:
             top_k=2,
             expert_hidden_dim=256,
             max_seq_len=256,
+        )
+
+    @classmethod
+    def rtx3060_50m(cls) -> MoEConfig:
+        """~51.1M-param MoE preset (8 experts/layer, Top-2, seq_len=512, vocab=4096) calibrated
+        to stay well under 5.0 GB peak VRAM on an RTX 3060 (6 GB) with BF16 autocast + pinned
+        DDR4 ZeRO-Offload."""
+        return cls(
+            vocab_size=4096,
+            d_model=384,
+            n_heads=6,
+            n_layers=9,
+            num_experts=8,
+            top_k=2,
+            expert_hidden_dim=512,
+            max_seq_len=512,
+            aux_loss_coef=0.01,
         )
 
 
@@ -101,13 +119,17 @@ class ExpertFFN(nn.Module):
 
 
 class TopKRouter(nn.Module):
-    """Token-choice Top-k MoE router with Switch-style load balancing auxiliary loss."""
+    """Token-choice Top-k MoE router with Switch-style load balancing auxiliary loss
+    and normalized Shannon expert-utilization entropy tracking."""
 
     def __init__(self, d_model: int, num_experts: int, top_k: int) -> None:
         super().__init__()
         self.num_experts = num_experts
         self.top_k = min(top_k, num_experts)
         self.gate = nn.Linear(d_model, num_experts, bias=False)
+        self.last_expert_fractions: list[float] = [1.0 / max(1, num_experts)] * num_experts
+        self.last_utilization_entropy: float = 1.0
+        self.last_aux_loss: float = 1.0
 
     def forward(
         self, x: torch.Tensor
@@ -123,6 +145,16 @@ class TopKRouter(nn.Module):
         tokens_per_expert = one_hot.sum(dim=1).mean(dim=0) / self.top_k
         router_prob_per_expert = probs.mean(dim=0)
         aux_loss = self.num_experts * (tokens_per_expert * router_prob_per_expert).sum()
+
+        # Track normalized Shannon entropy H(f) / log(E) in [0, 1] to detect router collapse.
+        with torch.no_grad():
+            f = tokens_per_expert.detach().clamp_min(1e-12)
+            entropy = float(-(f * f.log()).sum().item())
+            max_ent = math.log(self.num_experts) if self.num_experts > 1 else 1.0
+            self.last_utilization_entropy = max(0.0, min(1.0, entropy / max_ent))
+            self.last_expert_fractions = [float(v) for v in tokens_per_expert.detach().cpu().tolist()]
+            self.last_aux_loss = float(aux_loss.detach().item())
+
         return topk_weights.to(x.dtype), topk_indices, aux_loss
 
 
@@ -226,3 +258,18 @@ class FineGrainedMoEModel(nn.Module):
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
+
+    def router_utilization_stats(self) -> dict[str, float]:
+        """Return aggregate expert utilization entropy (normalized [0, 1]) & load balance stats."""
+        if not self.layers:
+            return {"mean_entropy": 1.0, "min_entropy": 1.0, "min_expert_frac": 1.0, "max_expert_frac": 1.0, "mean_aux_loss": 0.0}
+        entropies = [layer.router.last_utilization_entropy for layer in self.layers]
+        aux_losses = [layer.router.last_aux_loss for layer in self.layers]
+        all_fracs = [f for layer in self.layers for f in layer.router.last_expert_fractions]
+        return {
+            "mean_entropy": sum(entropies) / len(entropies),
+            "min_entropy": min(entropies),
+            "min_expert_frac": min(all_fracs) if all_fracs else 0.0,
+            "max_expert_frac": max(all_fracs) if all_fracs else 0.0,
+            "mean_aux_loss": sum(aux_losses) / len(aux_losses),
+        }

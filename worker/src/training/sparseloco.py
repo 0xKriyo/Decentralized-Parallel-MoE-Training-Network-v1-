@@ -52,35 +52,89 @@ def _unpack_2bit(raw: bytes, count: int) -> np.ndarray:
     return out[:count]
 
 
-class SparseLoCoCompressor:
-    """Top-k sparsification + 2-bit quantization with persistent local error feedback.
+DENSE_BF16_SCALE_SENTINEL = -1.0
 
-    Retains unsent coordinates and quantization residuals in FP32 `error_feedback`
-    buffers so zero gradient signal is permanently lost across outer DyLU rounds.
+
+def is_sparseloco_exempt(param_name: str) -> bool:
+    """Router/gating and LayerNorm/RMSNorm parameters are exempt from 2-bit Top-k sparsification
+    and are synchronized densely in BF16 to prevent router collapse and scale drift."""
+    low = param_name.lower()
+    return (
+        ".router." in low
+        or low.startswith("router.")
+        or "router.gate" in low
+        or "_norm." in low
+        or "final_norm." in low
+        or "rmsnorm" in low
+        or "layernorm" in low
+        or ".ln_" in low
+        or low.startswith("ln_")
+    )
+
+
+class SparseLoCoCompressor:
+    """Top-k sparsification + 2-bit quantization with persistent local error feedback
+    keyed by `(expert_group_id, param_name)`.
+
+    - Expert FFNs, attention projections, and embeddings use Top-k + 2-bit quantization + EF.
+    - Router/gating and RMSNorm/LayerNorm parameters are exempt from 2-bit sparsification
+      and synchronized densely in BF16 (with residual EF conservation).
     """
 
     def __init__(self, topk_ratio: float = 0.05) -> None:
         if not (0.0 < topk_ratio <= 1.0):
             raise ValueError(f"topk_ratio must be in (0, 1], got {topk_ratio}")
         self.topk_ratio = topk_ratio
+        self.error_feedback_by_group: dict[tuple[int, str], torch.Tensor] = {}
+        # Backwards-compatible view for default expert_group_id=0.
         self.error_feedback: dict[str, torch.Tensor] = {}
+
+    def get_error_feedback(self, expert_group_id: int, param_name: str) -> torch.Tensor | None:
+        return self.error_feedback_by_group.get((int(expert_group_id), param_name))
 
     def compress_pseudo_gradients(
         self,
         initial_weights: dict[str, torch.Tensor],
         final_weights: dict[str, torch.Tensor],
+        expert_group_id: int = 0,
     ) -> list[dataplane_pb2.SparseLoCoChunk]:
-        """Compute Δθ = θ^(0) - θ^(H), apply error feedback + Top-k + 2-bit quantization."""
+        """Compute Δθ = θ^(0) - θ^(H), apply group-scoped error feedback + BF16 (for exempt
+        router/norm params) or Top-k + 2-bit quantization (for expert FFNs & projections)."""
+        eg = int(expert_group_id)
         chunks: list[dataplane_pb2.SparseLoCoChunk] = []
         for name in sorted(initial_weights.keys()):
             w0 = initial_weights[name].detach().to(device="cpu", dtype=torch.float32)
             wh = final_weights[name].detach().to(device="cpu", dtype=torch.float32)
             delta = w0 - wh
 
-            prev_err = self.error_feedback.get(name)
+            ef_key = (eg, name)
+            prev_err = self.error_feedback_by_group.get(ef_key)
             g_acc = delta if prev_err is None else (delta + prev_err)
             flat = g_acc.reshape(-1)
             total = flat.numel()
+
+            if is_sparseloco_exempt(name):
+                # Exempt router/gating & RMSNorm/LayerNorm: dense BF16 sync (zero 2-bit Top-k loss).
+                bf16_t = flat.to(torch.bfloat16)
+                reconstructed = bf16_t.to(torch.float32)
+                residual = (flat - reconstructed).view_as(delta).clone()
+                self.error_feedback_by_group[ef_key] = residual
+                if eg == 0:
+                    self.error_feedback[name] = residual
+                raw_bf16 = bf16_t.view(torch.uint16).numpy().astype("<u2", copy=False).tobytes()
+                chunks.append(
+                    dataplane_pb2.SparseLoCoChunk(
+                        tensor_name=name,
+                        total_elements=total,
+                        topk_count=total,
+                        indices_bytes=b"",
+                        quantized_2bit_values=raw_bf16,
+                        scale_factor=DENSE_BF16_SCALE_SENTINEL,
+                        zero_point=0.0,
+                    )
+                )
+                continue
+
             k = max(1, min(total, int(math.ceil(total * self.topk_ratio))))
 
             # Deterministic top-k selection by absolute magnitude.
@@ -102,10 +156,13 @@ class SparseLoCoCompressor:
                 q_np = q_tensor.numpy()
                 deq_vals = q_tensor.to(torch.float32) * scale + zero_point
 
-            # Update local error feedback with exact unsent + quantization residual.
+            # Update group-scoped local error feedback with exact unsent + quantization residual.
             reconstructed = torch.zeros_like(flat)
             reconstructed[topk_idx] = deq_vals
-            self.error_feedback[name] = (flat - reconstructed).view_as(delta).clone()
+            residual = (flat - reconstructed).view_as(delta).clone()
+            self.error_feedback_by_group[ef_key] = residual
+            if eg == 0:
+                self.error_feedback[name] = residual
 
             indices_np = topk_idx.to(torch.int64).numpy().astype("<u4")
             chunks.append(
@@ -126,7 +183,7 @@ def decompress_chunks(
     chunks: list[dataplane_pb2.SparseLoCoChunk],
     shapes: dict[str, torch.Size],
 ) -> dict[str, torch.Tensor]:
-    """Reconstruct standardized FP32 sparse pseudo-gradient tensors from SparseLoCoChunks."""
+    """Reconstruct standardized FP32 sparse/dense-BF16 pseudo-gradient tensors from SparseLoCoChunks."""
     deltas: dict[str, torch.Tensor] = {}
     for ch in chunks:
         if ch.tensor_name not in shapes:
@@ -147,6 +204,24 @@ def decompress_chunks(
             )
         if not (math.isfinite(ch.scale_factor) and math.isfinite(ch.zero_point)):
             raise ValueError(f"chunk {ch.tensor_name}: non-finite scale_factor or zero_point")
+
+        # Dense BF16 path for exempt router/gating & norm parameters.
+        if ch.scale_factor == DENSE_BF16_SCALE_SENTINEL and len(ch.indices_bytes) == 0:
+            if k != expected_total:
+                raise ValueError(
+                    f"chunk {ch.tensor_name}: dense BF16 topk_count {k} != expected {expected_total}"
+                )
+            if len(ch.quantized_2bit_values) != expected_total * 2:
+                raise ValueError(
+                    f"chunk {ch.tensor_name}: dense BF16 payload length {len(ch.quantized_2bit_values)} != {expected_total * 2}"
+                )
+            u16 = np.frombuffer(ch.quantized_2bit_values, dtype="<u2").copy()
+            t = torch.from_numpy(u16).view(torch.bfloat16).to(torch.float32)
+            if not torch.isfinite(t).all():
+                raise ValueError(f"chunk {ch.tensor_name}: dense BF16 values contain NaN/Inf")
+            deltas[ch.tensor_name] = t.view(shape)
+            continue
+
         if len(ch.indices_bytes) != k * 4:
             raise ValueError(
                 f"chunk {ch.tensor_name}: indices_bytes length {len(ch.indices_bytes)} != {k * 4}"
@@ -277,19 +352,41 @@ class OuterMergeResult:
     peer_weights: dict[str, float]
     peer_tokens: dict[str, int]
     total_tokens: int
+    raw_outer_norm: float = 0.0
+    clipped_outer_norm: float = 0.0
+
+
+def clip_outer_pseudo_gradient(
+    avg_delta: dict[str, torch.Tensor], max_norm: float
+) -> tuple[float, float]:
+    """Global L2 norm clipping on aggregated outer pseudo-gradient Δ̄ for Nesterov stability."""
+    sq_sum = 0.0
+    for t in avg_delta.values():
+        sq_sum += float(t.double().pow(2).sum().item())
+    raw_norm = math.sqrt(sq_sum) if math.isfinite(sq_sum) else float("inf")
+    if max_norm > 0.0 and raw_norm > max_norm:
+        scale = max_norm / (raw_norm + 1e-6)
+        with torch.no_grad():
+            for t in avg_delta.values():
+                t.mul_(scale)
+        return raw_norm, max_norm
+    return raw_norm, raw_norm
 
 
 class OuterNesterovMerger:
-    """Standardized FP32 outer Nesterov momentum merger with token-weighted averaging w_i = H_i / Σ H_k."""
+    """Standardized FP32 outer Nesterov momentum merger with token-weighted averaging w_i = H_i / Σ H_k
+    and global outer pseudo-gradient L2 norm clipping for stability under 5x-10x DyLU step skew."""
 
     def __init__(
         self,
         initial_master_weights: dict[str, torch.Tensor],
         outer_lr: float = 0.7,
         outer_momentum: float = 0.9,
+        max_outer_delta_norm: float = 5.0,
     ) -> None:
         self.outer_lr = outer_lr
         self.outer_momentum = outer_momentum
+        self.max_outer_delta_norm = max_outer_delta_norm
         self.master_weights: dict[str, torch.Tensor] = {
             k: v.detach().to(device="cpu", dtype=torch.float32).clone()
             for k, v in initial_master_weights.items()
@@ -363,6 +460,8 @@ class OuterNesterovMerger:
                 if name in deltas:
                     acc.add_(deltas[name], alpha=w_i)
 
+        raw_norm, clipped_norm = clip_outer_pseudo_gradient(avg_delta, self.max_outer_delta_norm)
+
         # Standardized FP32 outer Nesterov momentum update:
         # v <- μ * v + Δ̄ ; θ <- θ - η_outer * (μ * v + Δ̄)
         with torch.no_grad():
@@ -378,4 +477,6 @@ class OuterNesterovMerger:
             peer_weights=peer_weights,
             peer_tokens=peer_tokens,
             total_tokens=total_tokens,
+            raw_outer_norm=raw_norm,
+            clipped_outer_norm=clipped_norm,
         )

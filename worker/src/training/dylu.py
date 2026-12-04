@@ -6,6 +6,7 @@ envelope emission.
 from __future__ import annotations
 
 import hashlib
+import json
 import struct
 import threading
 import time
@@ -217,6 +218,11 @@ class DyLURoundStats:
     mean_loss: float
     commitments_emitted: int
     envelope: dataplane_pb2.SparseLoCoEnvelope
+    mean_router_entropy: float = 0.0
+    mean_aux_loss: float = 0.0
+    compute_sec: float = 0.0
+    offload_sec: float = 0.0
+    compress_sec: float = 0.0
 
 
 BatchLoader = Callable[[int, int], tuple[torch.Tensor, torch.Tensor]]
@@ -265,6 +271,10 @@ class DyLUWorker:
         total_tokens = 0
         stale_rejections = 0
         losses: list[float] = []
+        router_entropies: list[float] = []
+        aux_losses: list[float] = []
+        compute_sec = 0.0
+        offload_sec = 0.0
 
         while time.monotonic() < compute_deadline:
             if stop_event is not None and stop_event.is_set():
@@ -283,23 +293,35 @@ class DyLUWorker:
 
             # 1. Load deterministic token batch for the leased micro-shard.
             input_ids, targets = self.batch_loader(grant.dataset_offset, grant.token_count)
-            input_ids = input_ids.to(self.device)
-            targets = targets.to(self.device)
+            input_ids = input_ids.to(self.device, non_blocking=(self.device.type == "cuda"))
+            targets = targets.to(self.device, non_blocking=(self.device.type == "cuda"))
 
             # 2. Forward & backward in native device precision -> stage gradients WITHOUT stepping AdamW!
+            t_comp = time.monotonic()
             self.model.zero_grad(set_to_none=True)
             if cfg.use_amp and self.device.type == "cuda":
                 with torch.amp.autocast(device_type="cuda", dtype=cfg.amp_dtype):
-                    _, loss, _ = self.model(input_ids, targets=targets)
+                    _, loss, aux_loss = self.model(input_ids, targets=targets)
             else:
-                _, loss, _ = self.model(input_ids, targets=targets)
+                _, loss, aux_loss = self.model(input_ids, targets=targets)
             assert loss is not None
             if not torch.isfinite(loss).all():
+                compute_sec += time.monotonic() - t_comp
                 self.optimizer.discard_staged()
                 stale_rejections += 1
                 continue
             loss.backward()
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            compute_sec += time.monotonic() - t_comp
+
+            t_off = time.monotonic()
             self.optimizer.stage_gradients_from_model()
+            offload_sec += time.monotonic() - t_off
+
+            r_stats = self.model.router_utilization_stats()
+            step_entropy = float(r_stats["mean_entropy"])
+            step_aux = float(aux_loss.detach().item())
 
             if cfg.simulated_step_delay_sec > 0:
                 time.sleep(cfg.simulated_step_delay_sec)
@@ -344,10 +366,17 @@ class DyLUWorker:
                     self.optimizer.discard_staged()
                     raise RuntimeError("coordinator CommitAck Ed25519 signature invalid")
 
+                t_commit = time.monotonic()
                 self.optimizer.commit_staged_step()
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                offload_sec += time.monotonic() - t_commit
+
                 inner_steps += 1
                 total_tokens += int(ack.tokens_processed)
                 losses.append(float(loss.item()))
+                router_entropies.append(step_entropy)
+                aux_losses.append(step_aux)
 
                 acked_manifest.append(
                     dataplane_pb2.AckedShardManifestEntry(
@@ -373,10 +402,24 @@ class DyLUWorker:
                 # REJECT_STALE (or invalid): immediately discard staging buffer, zero AdamW mutation!
                 self.optimizer.discard_staged()
                 stale_rejections += 1
+                print(
+                    f"[worker {self.keypair.peer_id()[:10]}] REJECT_STALE round={cfg.round_id} "
+                    f"shard={grant.shard_id} token={grant.fencing_token} "
+                    f"highest={int(ack.current_highest_token)} "
+                    f"DMOE_EVENT {json.dumps({'type': 'reject_stale', 'round_id': int(cfg.round_id), 'peer_id': self.keypair.peer_id(), 'shard_id': grant.shard_id, 'fencing_token': int(grant.fencing_token), 'highest_token': int(ack.current_highest_token)}, sort_keys=True)}",
+                    flush=True,
+                )
 
-        # 4. At outer barrier: compute Δθ_i = θ^(0) - θ_i^(H_i) and compress via SparseLoCo.
+        # 4. At outer barrier: compute Δθ_i = θ^(0) - θ_i^(H_i) and compress via SparseLoCo,
+        # keying error-feedback buffers strictly by (expert_group_id, param_name).
+        t_cmp = time.monotonic()
         theta_h = self.optimizer.snapshot_master_weights_cpu()
-        chunks = self.compressor.compress_pseudo_gradients(theta_0, theta_h)
+        chunks = self.compressor.compress_pseudo_gradients(
+            theta_0,
+            theta_h,
+            expert_group_id=cfg.expert_group_id,
+        )
+        compress_sec = time.monotonic() - t_cmp
 
         env = dataplane_pb2.SparseLoCoEnvelope(
             round_id=cfg.round_id,
@@ -396,6 +439,10 @@ class DyLUWorker:
         sign_envelope(self.keypair, env)
 
         mean_loss = sum(losses) / len(losses) if losses else float("nan")
+        mean_router_entropy = (
+            sum(router_entropies) / len(router_entropies) if router_entropies else 0.0
+        )
+        mean_aux_loss = sum(aux_losses) / len(aux_losses) if aux_losses else 0.0
         return DyLURoundStats(
             peer_id=self.keypair.peer_id(),
             round_id=cfg.round_id,
@@ -405,4 +452,9 @@ class DyLUWorker:
             mean_loss=mean_loss,
             commitments_emitted=len(step_commitments),
             envelope=env,
+            mean_router_entropy=mean_router_entropy,
+            mean_aux_loss=mean_aux_loss,
+            compute_sec=compute_sec,
+            offload_sec=offload_sec,
+            compress_sec=compress_sec,
         )

@@ -446,3 +446,102 @@ async fn test_pipeline_bus_direct_quic_and_fail_fast_abort() {
     stage0.shutdown().await.unwrap();
     stage1.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_gossip_blake3_lru_dedup_and_tier3_sth_only_scoping() {
+    let tmp = TempDir::new().unwrap();
+    let coord_kp = KeyPair::generate();
+    let coord_pub = coord_kp.public_key().to_vec();
+
+    // 2 Tier 1 peers in expert_group_id=0 + 1 Tier 3 peer in STH-only mode.
+    let mut nodes = Vec::new();
+    for i in 0..3 {
+        let kp = KeyPair::generate();
+        let node = MeshNode::start(MeshConfig {
+            identity_seed: kp.seed(),
+            storage_dir: tmp.path().join(format!("scope-{i}")),
+            checkpoint_dir: None,
+            uds_path: None,
+            bind_addr: None,
+            coordinator_pub_key: Some(coord_pub.clone()),
+            enable_relay: false,
+        })
+        .await
+        .expect("start MeshNode");
+        nodes.push(node);
+    }
+
+    let addrs: Vec<_> = nodes.iter().map(|n| n.endpoint_addr()).collect();
+    for (i, node) in nodes.iter().enumerate() {
+        for (j, addr) in addrs.iter().enumerate() {
+            if i != j {
+                node.register_peer(addr.clone()).await;
+            }
+        }
+    }
+    // Scope expert_group_id=0 strictly to Tier 1 peers (nodes 0 & 1); put Tier 3 (node 2) in STH-only mode!
+    nodes[0]
+        .set_delta_group_peers(0, vec![addrs[0].clone(), addrs[1].clone()])
+        .await;
+    nodes[1]
+        .set_delta_group_peers(0, vec![addrs[0].clone(), addrs[1].clone()])
+        .await;
+    nodes[2].set_sth_only_mode(true);
+
+    let root = hash_leaf(b"tier3-sth-only-leaf");
+    let sth = sign_sth(&coord_kp, "dmoe-cluster", 7, root, 1796245001000, 2);
+
+    // Construct a ~256 KB SparseLoCoEnvelope with piggybacked STH.
+    let big_payload = vec![0xABu8; 256 * 1024];
+    let env = SparseLoCoEnvelope {
+        round_id: 1,
+        expert_group_id: 0,
+        sender_peer_id: nodes[0].iroh_id_string(),
+        total_tokens_processed: 512,
+        inner_steps: 8,
+        compressed_deltas: vec![dmoe_common::proto::dmoe::dataplane::v1::SparseLoCoChunk {
+            tensor_name: "layers.0.experts.0.w1.weight".to_string(),
+            total_elements: 65536,
+            topk_count: 16384,
+            indices_bytes: vec![0u8; 16384 * 4],
+            quantized_2bit_values: big_payload,
+            scale_factor: 0.01,
+            zero_point: 0.0,
+        }],
+        latest_sth: Some(sth),
+        created_unix_ms: 1796245001100,
+        ..Default::default()
+    };
+
+    // First publish: sends delta to peer 1 ONLY, sends lightweight STH to peers 1 & 2!
+    let contacted = nodes[0].gossip_sth().gossip_delta(env.clone()).await.unwrap();
+    assert_eq!(contacted, 1, "expected delta fanout strictly to 1 expert-group peer");
+
+    // Second publish of identical envelope MUST be deduplicated by BLAKE3 LRU cache (0 sends!).
+    let dup_contacted = nodes[0].gossip_sth().gossip_delta(env).await.unwrap();
+    assert_eq!(dup_contacted, 0, "duplicate envelope must be dropped by BLAKE3 LRU");
+    assert!(nodes[0].gossip_sth().envelopes_deduped() >= 1);
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Peer 1 (Tier 1 same group) received the delta AND STH.
+    assert_eq!(nodes[1].gossip_sth().envelopes_recv(), 1);
+    assert!(nodes[1].gossip_sth().delta_bytes_recv() > 256 * 1024);
+
+    // Peer 2 (Tier 3 STH-only) received the STH (~200 bytes) and ZERO weight delta bytes!
+    assert_eq!(nodes[2].gossip_sth().envelopes_recv(), 0);
+    assert_eq!(nodes[2].gossip_sth().delta_bytes_recv(), 0);
+    assert!(
+        nodes[2].gossip_sth().sth_bytes_recv() > 0 && nodes[2].gossip_sth().sth_bytes_recv() < 4096,
+        "Tier 3 STH-only peer should receive only kilobytes of STH traffic, got {} bytes",
+        nodes[2].gossip_sth().sth_bytes_recv()
+    );
+    assert_eq!(
+        nodes[2].gossip_sth().latest_sth().await.map(|s| s.tree_size),
+        Some(7)
+    );
+
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}

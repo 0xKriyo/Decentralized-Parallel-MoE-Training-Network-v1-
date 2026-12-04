@@ -2,33 +2,33 @@
   "status": "PASS",
   "raft_cluster_nodes": 3,
   "rounds_completed": 5,
-  "effective_tokens_per_sec": 3681.36,
+  "effective_tokens_per_sec": 2585.21,
   "validation_loss_trajectory": [
     3.8825,
-    2.5682,
-    1.4926,
-    0.9136,
-    0.4643,
-    0.2772
+    3.3141,
+    2.1783,
+    1.3015,
+    0.9075,
+    0.552
   ],
   "bandwidth_per_tier": {
-    "tier1_envelope_bytes_total": 1184893,
-    "tier1_avg_upload_mbps": 2.0653,
-    "tier2_envelope_bytes_total": 2344250,
+    "tier1_envelope_bytes_total": 1180825,
+    "tier1_avg_upload_mbps": 2.0297,
+    "tier2_envelope_bytes_total": 2347426,
     "tier2_pipeline_compressed_bytes": 6240,
     "tier2_pipeline_raw_fp16_bytes": 147456,
     "tier2_pipeline_compression_reduction_pct": 95.77,
     "tier3_configured_cap_mbps": 15.0
   },
-  "fail_fast_recovery_sec": 0.2758,
-  "audit_latency_ms": 698.27,
-  "rfc3161_tsa_anchor_leaf_index": 269,
+  "fail_fast_recovery_sec": 0.2762,
+  "audit_latency_ms": 818.79,
+  "rfc3161_tsa_anchor_leaf_index": 193,
   "scenarios": {
     "A_heterogeneous_dylu": {
       "passed": true,
       "monotonic_loss_decrease": true,
       "initial_loss": 3.8825,
-      "final_loss": 0.2772
+      "final_loss": 0.552
     },
     "B_zombie_lease_sigstop": {
       "passed": true,
@@ -38,14 +38,14 @@
     },
     "C_tier2_crash_griefing": {
       "passed": true,
-      "fail_fast_recovery_sec": 0.2758,
+      "fail_fast_recovery_sec": 0.2762,
       "stage2_penalty_applied": -0.25,
       "tier3_spillover_tasks": [
-        8,
-        8,
-        8
+        7,
+        7,
+        7
       ],
-      "repeat_drop_status": 1
+      "repeat_drop_status": 2
     },
     "D_regional_asn_sybil": {
       "passed": true,
@@ -57,11 +57,11 @@
       "passed": true,
       "loud_attackers_clipped_by_multikrum": 2,
       "stealth_divergent_step_bisected": 27,
-      "transparency_log_eviction_leaf": 276,
+      "transparency_log_eviction_leaf": 199,
       "banned_from_next_vrf_roster": true
     },
     "F_coordinator_split_view": {
-      "detection_latency_ms": 178.53,
+      "detection_latency_ms": 187.93,
       "equivocation_proofs_verified": 4,
       "gossip_cycles": 1,
       "honest_peers_halted": 4,

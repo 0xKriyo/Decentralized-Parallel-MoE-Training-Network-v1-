@@ -18,6 +18,7 @@ worker/.pytest_cache/
 # Local runtime & test artifacts
 .tmp/
 data/
+bench/data/
 *.db
 *.bolt
 *.log

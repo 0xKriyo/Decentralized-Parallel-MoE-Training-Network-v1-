@@ -12,7 +12,7 @@ UV := uv
 
 PROTO_FILES := proto/transparency.proto proto/control.proto proto/dataplane.proto
 
-.PHONY: proto proto-lint test-crypto test-go-crypto test-rust-crypto test-py-crypto test-cross-lang test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-phase7 test-phase7-docker test-phase9 test-chaos test-chaos-docker test-all clean
+.PHONY: proto proto-lint test-crypto test-go-crypto test-rust-crypto test-py-crypto test-cross-lang test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-phase7 test-phase7-docker test-phase9 test-chaos test-chaos-docker bench-gpu test-all clean
 
 proto-lint:
 	(cd proto && $(BUF) lint)
@@ -92,6 +92,10 @@ test-chaos:
 test-chaos-docker:
 	$(UV) run --offline --project worker pytest -v -s sim/tests/test_e2e_chaos_docker.py
 	@echo "==> Phase 9 Live-Container Docker Compose Chaos Suite PASSED."
+
+bench-gpu:
+	$(UV) run --offline --project worker python bench/run_real_benchmark.py
+	@echo "==> Real-Hardware RTX 3060 TinyStories Benchmark Complete: bench/results/rtx3060_benchmark_report.json"
 
 test-all: proto test-crypto test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-chaos
 	@echo "==> All phases (0 through 8) verification suites PASSED."

@@ -289,6 +289,19 @@ func (b *Broker) GetShard(roundID uint64, shardID string) (MicroShard, bool) {
 	return *s, true
 }
 
+// GetRoundShards returns deterministic copies of all micro-shards for roundID.
+func (b *Broker) GetRoundShards(roundID uint64) []MicroShard {
+	order := b.roundOrder[roundID]
+	sm := b.shards[roundID]
+	out := make([]MicroShard, 0, len(order))
+	for _, id := range order {
+		if s, ok := sm[id]; ok {
+			out = append(out, *s)
+		}
+	}
+	return out
+}
+
 // SnapshotState holds deterministic lease broker state for Raft snapshotting.
 type SnapshotState struct {
 	Shards []MicroShard `json:"shards"`

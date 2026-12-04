@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
 bytes.workspace = true
 dmoe-common = { path = "../dmoe-common" }
 hex.workspace = true

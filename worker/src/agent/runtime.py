@@ -5,6 +5,7 @@ end-to-end with the Go Raft coordinator (mTLS + Ed25519 gRPC) and the local Rust
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import queue
@@ -48,6 +49,7 @@ from verification import (
     ByzantineOuterMerger,
     ReplayAuditor,
     record_worker_segment,
+    sign_audit_verdict,
     verify_toploc_proof,
 )
 
@@ -87,6 +89,7 @@ class WorkerDaemonConfig:
     heartbeat_interval_sec: float = 2.0
     round_duration_override_sec: float = 0.0
     grace_override_sec: float = 0.0
+    step_delay_sec: float = 0.0
     gossip_collect_sec: float = 1.5
     pipeline_keepalive_sec: float = 1.5
     pipeline_num_microbatches: int = 4
@@ -153,6 +156,7 @@ class StandaloneWorkerDaemon:
             expert_hidden_dim=48,
             max_seq_len=32,
         )
+        torch.manual_seed(42)
         self.model = FineGrainedMoEModel(self.model_cfg).to(self.device)
         self.model_lock = threading.Lock()
         self.optimizer = StagedZeROOffloadAdamW(
@@ -162,6 +166,7 @@ class StandaloneWorkerDaemon:
         self.batch_loader = _deterministic_batch_loader(
             vocab=self.model_cfg.vocab_size, seq_len=16, batch_size=4
         )
+        self._val_batches = [self.batch_loader(99000 + i * 64, 64) for i in range(4)]
         self.outer_merger = ByzantineOuterMerger(
             self.optimizer.snapshot_master_weights_cpu(),
             outer_lr=0.7,
@@ -194,6 +199,23 @@ class StandaloneWorkerDaemon:
         self._latest_sth: transparency_pb2.SignedTreeHead | None = None
         self._equiv_thread: threading.Thread | None = None
         self._equiv_stream = None
+
+    def _emit_event(self, payload: dict[str, object]) -> None:
+        print(f"DMOE_EVENT {json.dumps(payload, sort_keys=True)}", flush=True)
+
+    def _evaluate_val_loss(self) -> float:
+        with self.model_lock:
+            was_training = self.model.training
+            self.model.eval()
+            total = 0.0
+            with torch.no_grad():
+                for x, y in self._val_batches:
+                    _, loss, _ = self.model(x.to(self.device), targets=y.to(self.device))
+                    assert loss is not None
+                    total += float(loss.item())
+            if was_training:
+                self.model.train()
+            return total / max(1, len(self._val_batches))
 
     def save_emergency_checkpoint(self, reason: str, filename: str = "emergency_watchdog_ckpt.safetensors") -> str:
         ckpt_path = self.scratch_dir / filename
@@ -395,6 +417,7 @@ class StandaloneWorkerDaemon:
         collector = threading.Thread(target=_collect_deltas, daemon=True)
         collector.start()
 
+        t_round = time.monotonic()
         dylu = DyLUWorker(
             keypair=self.keypair,
             model=self.model,
@@ -413,6 +436,7 @@ class StandaloneWorkerDaemon:
                 grace_sec=grace_dur,
                 step_commitment_interval=50,
                 base_checkpoint_blake3=asgn.checkpoint_blake3_root or "blake3:init",
+                simulated_step_delay_sec=self.cfg.step_delay_sec,
             ),
             latest_sth=self._latest_sth,
             stop_event=self.halt_event,
@@ -453,11 +477,36 @@ class StandaloneWorkerDaemon:
                     drop_invalid=True,
                 )
                 self.optimizer.load_master_weights(report.merge_result.master_weights)
+            val_loss = self._evaluate_val_loss()
+            elapsed = time.monotonic() - t_round
             print(
                 f"[worker {self.keypair.peer_id()[:10]}] Tier 1 round {asgn.round_id} complete: "
                 f"steps={stats.inner_steps} tokens={stats.total_tokens_processed} "
-                f"accepted_peers={len(report.accepted_peer_ids)} rejected={len(report.rejected_peer_ids)}",
+                f"val_loss={val_loss:.4f} accepted_peers={len(report.accepted_peer_ids)} "
+                f"rejected={len(report.rejected_peer_ids)}",
                 flush=True,
+            )
+            self._emit_event(
+                {
+                    "type": "tier1_round_complete",
+                    "round_id": int(asgn.round_id),
+                    "peer_id": self.keypair.peer_id(),
+                    "steps": int(stats.inner_steps),
+                    "tokens": int(stats.total_tokens_processed),
+                    "stale_rejections": int(stats.stale_rejections),
+                    "val_loss": round(val_loss, 6),
+                    "accepted_peers": list(report.accepted_peer_ids),
+                    "rejected_peers": list(report.rejected_peer_ids),
+                    "acked_manifest": [
+                        {
+                            "shard_id": e.shard_id,
+                            "fencing_token": int(e.fencing_token),
+                            "tokens_processed": int(e.tokens_processed),
+                        }
+                        for e in stats.envelope.acked_manifest
+                    ],
+                    "elapsed_sec": round(elapsed, 4),
+                }
             )
 
     def _run_tier2_stage_round(self, asgn: control_pb2.TierAssignment) -> None:
@@ -465,9 +514,17 @@ class StandaloneWorkerDaemon:
         round_dur = (
             self.cfg.round_duration_override_sec
             if self.cfg.round_duration_override_sec > 0
-            else max(1.0, float(asgn.vrf_commitment.round_duration_sec))
+            else max(2.0, float(asgn.vrf_commitment.round_duration_sec))
         )
-        round_end = time.monotonic() + round_dur
+        now_wall = time.time()
+        start_wall = (
+            float(asgn.vrf_commitment.round_start_unix_ms) / 1000.0
+            if asgn.vrf_commitment.round_start_unix_ms > 0
+            else now_wall
+        )
+        round_end_wall = max(now_wall + 1.5, start_wall + round_dur)
+        wave_cutoff_wall = round_end_wall - 1.5
+        round_end = time.monotonic() + max(1.0, round_end_wall - now_wall)
         stage_idx = int(asgn.pipeline_stage_index)
         num_stages = max(1, len(asgn.pipeline_peers))
         pipeline_id = int(asgn.pipeline_id)
@@ -497,14 +554,16 @@ class StandaloneWorkerDaemon:
         rx_stop = threading.Event()
         rx_stream_holder: list[object] = []
 
+        # Open RecvPipelineTensor synchronously BEFORE emitting `tier2_pipeline_started`
+        # so Rust `pipeline_bus.subscribe()` is live before any peer sends wave 0, mb 0.
+        rx_stream = self.mesh_client.recv_pipeline_tensor(
+            round_id=asgn.round_id, pipeline_id=pipeline_id, local_stage=stage_idx
+        )
+        rx_stream_holder.append(rx_stream)
+
         def _rx_loop() -> None:
-            assert self.mesh_client is not None
             try:
-                stream = self.mesh_client.recv_pipeline_tensor(
-                    round_id=asgn.round_id, pipeline_id=pipeline_id, local_stage=stage_idx
-                )
-                rx_stream_holder.append(stream)
-                for resp in stream:
+                for resp in rx_stream:
                     if rx_stop.is_set() or self.halt_event.is_set():
                         return
                     if not resp.HasField("frame"):
@@ -522,6 +581,7 @@ class StandaloneWorkerDaemon:
 
         rx_thread = threading.Thread(target=_rx_loop, daemon=True)
         rx_thread.start()
+        time.sleep(0.15)
 
         def _abort_and_spillover(accused_stage: int | None, reason: str) -> None:
             stage_opt.discard_staged()
@@ -535,7 +595,8 @@ class StandaloneWorkerDaemon:
                                 src_stage=stage_idx,
                                 dst_stage=nb,
                                 abort_signal=True,
-                            )
+                            ),
+                            timeout_sec=1.0,
                         )
                     except grpc.RpcError:
                         pass
@@ -551,13 +612,59 @@ class StandaloneWorkerDaemon:
                     fault_reason=reason,
                 )
                 try:
-                    self.coord_client.report_fault(fr)
+                    ack = self.coord_client.report_fault(fr)
+                    self._emit_event(
+                        {
+                            "type": "tier2_fault_reported",
+                            "round_id": int(asgn.round_id),
+                            "peer_id": self.keypair.peer_id(),
+                            "pipeline_id": int(pipeline_id),
+                            "stage_index": int(stage_idx),
+                            "accused_peer_id": accused_peer,
+                            "accused_stage": int(accused_stage),
+                            "reason": reason,
+                            "penalty_applied": bool(ack.penalty_applied),
+                            "spillover_to_tier3": bool(ack.spillover_to_tier3),
+                        }
+                    )
                 except grpc.RpcError:
                     pass
-            self._run_tier3_spillover(asgn.round_id, round_end)
+            tasks_done, toploc_ok = self._run_tier3_spillover(asgn.round_id, round_end, emit_event=False)
+            self._emit_event(
+                {
+                    "type": "tier2_spillover_complete",
+                    "round_id": int(asgn.round_id),
+                    "peer_id": self.keypair.peer_id(),
+                    "pipeline_id": int(pipeline_id),
+                    "stage_index": int(stage_idx),
+                    "reason": reason,
+                    "tasks_completed": int(tasks_done),
+                    "toploc_accepted": int(toploc_ok),
+                }
+            )
 
-        def _recv_frame(q: queue.Queue[dataplane_pb2.PipelineFrame]) -> dataplane_pb2.PipelineFrame | None:
-            deadline = time.monotonic() + self.cfg.pipeline_keepalive_sec
+        def _send_with_route_wait(frame: dataplane_pb2.PipelineFrame, allow_route_wait: bool) -> None:
+            wait_deadline = time.monotonic() + (3.0 if allow_route_wait else 0.0)
+            while True:
+                try:
+                    self.mesh_client.send_pipeline_tensor(frame)
+                    return
+                except grpc.RpcError as exc:
+                    if (
+                        allow_route_wait
+                        and exc.code() in (grpc.StatusCode.NOT_FOUND, grpc.StatusCode.UNAVAILABLE)
+                        and time.monotonic() < wait_deadline
+                        and not self.halt_event.is_set()
+                    ):
+                        time.sleep(0.05)
+                        continue
+                    raise
+
+        def _recv_frame(
+            q: queue.Queue[dataplane_pb2.PipelineFrame], first_wait: bool = False
+        ) -> dataplane_pb2.PipelineFrame | None:
+            timeout = self.cfg.pipeline_keepalive_sec + (1.5 if first_wait else 0.0)
+            deadline = min(round_end, time.monotonic() + timeout)
             while time.monotonic() < deadline and not self.halt_event.is_set():
                 try:
                     return q.get(timeout=0.05)
@@ -565,135 +672,179 @@ class StandaloneWorkerDaemon:
                     continue
             return None
 
-        saved_io: dict[int, tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]] = {}
+        self._emit_event(
+            {
+                "type": "tier2_pipeline_started",
+                "round_id": int(asgn.round_id),
+                "peer_id": self.keypair.peer_id(),
+                "pipeline_id": int(pipeline_id),
+                "stage_index": int(stage_idx),
+                "num_stages": int(num_stages),
+            }
+        )
+
+        wave = 0
         try:
-            microbatches = [self.batch_loader(asgn.round_id * 1000 + mb * 64, 64) for mb in range(num_mb)]
-            warmup = min(num_stages - 1 - stage_idx, num_mb)
-            fwd_done = 0
-            bwd_done = 0
-            stage_mod.zero_grad(set_to_none=True)
+            while time.time() < wave_cutoff_wall and not self.halt_event.is_set():
+                saved_io: dict[int, tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]] = {}
+                microbatches = [
+                    self.batch_loader(asgn.round_id * 1000 + wave * 256 + mb * 64, 64)
+                    for mb in range(num_mb)
+                ]
+                warmup = min(num_stages - 1 - stage_idx, num_mb)
+                fwd_done = 0
+                bwd_done = 0
+                stage_mod.zero_grad(set_to_none=True)
 
-            def _do_fwd(mb_id: int) -> bool:
-                if self.halt_event.is_set():
-                    return False
-                if stage_idx == 0:
-                    inp = microbatches[mb_id][0].to(self.device)
+                def _do_fwd(mb_id: int) -> bool:
+                    if self.halt_event.is_set():
+                        return False
+                    is_first = wave == 0 and mb_id == 0
+                    if stage_idx == 0:
+                        inp = microbatches[mb_id][0].to(self.device)
+                        out, _, aux = stage_mod.forward_stage(inp)
+                        saved_io[mb_id] = (None, out, aux)
+                        frame, _ = comp.compress(
+                            out, asgn.round_id, wave * num_mb + mb_id, 0, 1,
+                            dataplane_pb2.PIPELINE_FRAME_DIRECTION_FORWARD,
+                            (asgn.round_id << 20) ^ ((wave * num_mb + mb_id) << 4) ^ 0,
+                        )
+                        try:
+                            _send_with_route_wait(frame, allow_route_wait=is_first)
+                        except grpc.RpcError:
+                            if time.time() >= wave_cutoff_wall:
+                                return False
+                            _abort_and_spillover(1, "send_failed")
+                            return False
+                        time.sleep(0.08)
+                        return True
+
+                    frame = _recv_frame(fwd_q, first_wait=is_first)
+                    if frame is None:
+                        if time.time() >= wave_cutoff_wall:
+                            return False
+                        _abort_and_spillover(stage_idx - 1, "keepalive_timeout")
+                        return False
+                    if frame.abort_signal:
+                        _abort_and_spillover(None, "peer_abort_signal")
+                        return False
+                    inp = comp.decompress(frame, device=self.device).detach().requires_grad_(True)
+                    if stage_idx == num_stages - 1:
+                        targets = microbatches[mb_id][1].to(self.device)
+                        _, loss, _ = stage_mod.forward_stage(inp, targets=targets)
+                        assert loss is not None
+                        saved_io[mb_id] = (inp, loss, None)
+                        return True
                     out, _, aux = stage_mod.forward_stage(inp)
-                    saved_io[mb_id] = (None, out, aux)
-                    frame, _ = comp.compress(
-                        out, asgn.round_id, mb_id, 0, 1,
+                    saved_io[mb_id] = (inp, out, aux)
+                    out_frame, _ = comp.compress(
+                        out, asgn.round_id, wave * num_mb + mb_id, stage_idx, stage_idx + 1,
                         dataplane_pb2.PIPELINE_FRAME_DIRECTION_FORWARD,
-                        (asgn.round_id << 20) ^ (mb_id << 4) ^ 0,
+                        (asgn.round_id << 20) ^ ((wave * num_mb + mb_id) << 4) ^ stage_idx,
                     )
                     try:
-                        self.mesh_client.send_pipeline_tensor(frame)
+                        _send_with_route_wait(out_frame, allow_route_wait=is_first)
                     except grpc.RpcError:
-                        _abort_and_spillover(1, "send_failed")
+                        if time.time() >= wave_cutoff_wall:
+                            return False
+                        _abort_and_spillover(stage_idx + 1, "send_failed")
                         return False
                     return True
 
-                frame = _recv_frame(fwd_q)
-                if frame is None:
-                    _abort_and_spillover(stage_idx - 1, "keepalive_timeout")
-                    return False
-                if frame.abort_signal:
-                    _abort_and_spillover(None, "peer_abort_signal")
-                    return False
-                inp = comp.decompress(frame, device=self.device).detach().requires_grad_(True)
-                if stage_idx == num_stages - 1:
-                    targets = microbatches[mb_id][1].to(self.device)
-                    _, loss, _ = stage_mod.forward_stage(inp, targets=targets)
-                    assert loss is not None
-                    saved_io[mb_id] = (inp, loss, None)
-                    return True
-                out, _, aux = stage_mod.forward_stage(inp)
-                saved_io[mb_id] = (inp, out, aux)
-                out_frame, _ = comp.compress(
-                    out, asgn.round_id, mb_id, stage_idx, stage_idx + 1,
-                    dataplane_pb2.PIPELINE_FRAME_DIRECTION_FORWARD,
-                    (asgn.round_id << 20) ^ (mb_id << 4) ^ stage_idx,
-                )
-                try:
-                    self.mesh_client.send_pipeline_tensor(out_frame)
-                except grpc.RpcError:
-                    _abort_and_spillover(stage_idx + 1, "send_failed")
-                    return False
-                return True
-
-            def _do_bwd(mb_id: int) -> bool:
-                if self.halt_event.is_set():
-                    return False
-                if stage_idx == num_stages - 1:
-                    inp, loss, _ = saved_io.pop(mb_id)
-                    assert inp is not None
-                    (loss / num_mb).backward()
-                    assert inp.grad is not None
-                    grad_frame, _ = comp.compress(
-                        inp.grad, asgn.round_id, mb_id, stage_idx, stage_idx - 1,
-                        dataplane_pb2.PIPELINE_FRAME_DIRECTION_BACKWARD,
-                        (asgn.round_id << 20) ^ (mb_id << 4) ^ (stage_idx + 8),
-                    )
-                    try:
-                        self.mesh_client.send_pipeline_tensor(grad_frame)
-                    except grpc.RpcError:
-                        _abort_and_spillover(stage_idx - 1, "send_failed")
+                def _do_bwd(mb_id: int) -> bool:
+                    if self.halt_event.is_set():
                         return False
+                    is_first = wave == 0 and mb_id == 0
+                    if stage_idx == num_stages - 1:
+                        inp, loss, _ = saved_io.pop(mb_id)
+                        assert inp is not None
+                        (loss / num_mb).backward()
+                        assert inp.grad is not None
+                        grad_frame, _ = comp.compress(
+                            inp.grad, asgn.round_id, wave * num_mb + mb_id, stage_idx, stage_idx - 1,
+                            dataplane_pb2.PIPELINE_FRAME_DIRECTION_BACKWARD,
+                            (asgn.round_id << 20) ^ ((wave * num_mb + mb_id) << 4) ^ (stage_idx + 8),
+                        )
+                        try:
+                            _send_with_route_wait(grad_frame, allow_route_wait=is_first)
+                        except grpc.RpcError:
+                            if time.time() >= wave_cutoff_wall:
+                                return False
+                            _abort_and_spillover(stage_idx - 1, "send_failed")
+                            return False
+                        return True
+
+                    frame = _recv_frame(bwd_q, first_wait=is_first)
+                    if frame is None:
+                        if time.time() >= wave_cutoff_wall:
+                            return False
+                        _abort_and_spillover(stage_idx + 1, "keepalive_timeout")
+                        return False
+                    if frame.abort_signal:
+                        _abort_and_spillover(None, "peer_abort_signal")
+                        return False
+                    grad_out = comp.decompress(frame, device=self.device)
+                    inp, out, aux = saved_io.pop(mb_id)
+                    if aux is not None and aux.requires_grad and self.model_cfg.aux_loss_coef > 0:
+                        aux_scaled = aux * (self.model_cfg.aux_loss_coef / max(1, self.model_cfg.n_layers) / num_mb)
+                        torch.autograd.backward([out, aux_scaled], [grad_out, None])
+                    else:
+                        out.backward(grad_out)
+                    if stage_idx > 0:
+                        assert inp is not None and inp.grad is not None
+                        grad_frame, _ = comp.compress(
+                            inp.grad, asgn.round_id, wave * num_mb + mb_id, stage_idx, stage_idx - 1,
+                            dataplane_pb2.PIPELINE_FRAME_DIRECTION_BACKWARD,
+                            (asgn.round_id << 20) ^ ((wave * num_mb + mb_id) << 4) ^ (stage_idx + 8),
+                        )
+                        try:
+                            _send_with_route_wait(grad_frame, allow_route_wait=is_first)
+                        except grpc.RpcError:
+                            if time.time() >= wave_cutoff_wall:
+                                return False
+                            _abort_and_spillover(stage_idx - 1, "send_failed")
+                            return False
                     return True
 
-                frame = _recv_frame(bwd_q)
-                if frame is None:
-                    _abort_and_spillover(stage_idx + 1, "keepalive_timeout")
-                    return False
-                if frame.abort_signal:
-                    _abort_and_spillover(None, "peer_abort_signal")
-                    return False
-                grad_out = comp.decompress(frame, device=self.device)
-                inp, out, aux = saved_io.pop(mb_id)
-                if aux is not None and aux.requires_grad and self.model_cfg.aux_loss_coef > 0:
-                    aux_scaled = aux * (self.model_cfg.aux_loss_coef / max(1, self.model_cfg.n_layers) / num_mb)
-                    torch.autograd.backward([out, aux_scaled], [grad_out, None])
-                else:
-                    out.backward(grad_out)
-                if stage_idx > 0:
-                    assert inp is not None and inp.grad is not None
-                    grad_frame, _ = comp.compress(
-                        inp.grad, asgn.round_id, mb_id, stage_idx, stage_idx - 1,
-                        dataplane_pb2.PIPELINE_FRAME_DIRECTION_BACKWARD,
-                        (asgn.round_id << 20) ^ (mb_id << 4) ^ (stage_idx + 8),
-                    )
-                    try:
-                        self.mesh_client.send_pipeline_tensor(grad_frame)
-                    except grpc.RpcError:
-                        _abort_and_spillover(stage_idx - 1, "send_failed")
-                        return False
-                return True
+                for _ in range(warmup):
+                    if not _do_fwd(fwd_done):
+                        return
+                    fwd_done += 1
+                while fwd_done < num_mb:
+                    if not _do_fwd(fwd_done):
+                        return
+                    fwd_done += 1
+                    if not _do_bwd(bwd_done):
+                        return
+                    bwd_done += 1
+                while bwd_done < num_mb:
+                    if not _do_bwd(bwd_done):
+                        return
+                    bwd_done += 1
 
-            for _ in range(warmup):
-                if not _do_fwd(fwd_done):
-                    return
-                fwd_done += 1
-            while fwd_done < num_mb:
-                if not _do_fwd(fwd_done):
-                    return
-                fwd_done += 1
-                if not _do_bwd(bwd_done):
-                    return
-                bwd_done += 1
-            while bwd_done < num_mb:
-                if not _do_bwd(bwd_done):
-                    return
-                bwd_done += 1
-
-            stage_opt.stage_gradients_from_model()
-            stage_opt.commit_staged_step()
+                stage_opt.stage_gradients_from_model()
+                stage_opt.commit_staged_step()
+                wave += 1
         finally:
             rx_stop.set()
             for s in rx_stream_holder:
                 cancel_fn = getattr(s, "cancel", None)
                 if callable(cancel_fn):
                     cancel_fn()
+            self._emit_event(
+                {
+                    "type": "tier2_pipeline_done",
+                    "round_id": int(asgn.round_id),
+                    "peer_id": self.keypair.peer_id(),
+                    "pipeline_id": int(pipeline_id),
+                    "stage_index": int(stage_idx),
+                    "waves": int(wave),
+                }
+            )
 
-    def _run_tier3_spillover(self, round_id: int, deadline_monotonic: float) -> None:
+    def _run_tier3_spillover(
+        self, round_id: int, deadline_monotonic: float, emit_event: bool = True
+    ) -> tuple[int, int]:
         t3 = Tier3StatelessWorker(
             keypair=self.keypair,
             model=self.model,
@@ -707,6 +858,7 @@ class StandaloneWorkerDaemon:
             max_tasks=6,
             stop_event=self.halt_event,
         )
+        toploc_accepted = 0
         if self.coord_client is not None:
             for proof in res.proofs:
                 if self.halt_event.is_set():
@@ -715,9 +867,22 @@ class StandaloneWorkerDaemon:
                 check = verify_toploc_proof(proof, self.model, expected_round_id=round_id)
                 if check.passed:
                     try:
-                        self.coord_client.submit_toploc_proof(proof)
+                        ack = self.coord_client.submit_toploc_proof(proof)
+                        if ack.accepted:
+                            toploc_accepted += 1
                     except grpc.RpcError:
                         pass
+        if emit_event:
+            self._emit_event(
+                {
+                    "type": "tier3_round_complete",
+                    "round_id": int(round_id),
+                    "peer_id": self.keypair.peer_id(),
+                    "tasks_completed": int(res.tasks_completed),
+                    "toploc_accepted": int(toploc_accepted),
+                }
+            )
+        return int(res.tasks_completed), int(toploc_accepted)
 
     def _process_pending_replay_audits(self) -> None:
         if self.coord_client is None or self.halt_event.is_set():
@@ -736,31 +901,118 @@ class StandaloneWorkerDaemon:
             auditor_gpu_arch=self.cfg.gpu_arch,
             device=self.device,
         )
-        init_w = self.optimizer.snapshot_master_weights_cpu()
         for ch in challenges:
             if self.halt_event.is_set():
                 return
+            t_audit = time.monotonic()
             shards = [
                 (int(e.fencing_token) * 64, int(e.tokens_processed) or 64)
                 for e in ch.shard_manifest
             ] or [(0, 64), (64, 64)]
-            claimed = record_worker_segment(
-                cfg=self.model_cfg,
-                initial_weights=init_w,
-                shard_offsets=shards,
-                batch_loader=self.batch_loader,
-                lr=2e-3,
-                device=self.device,
-            )
-            verdict = auditor.audit_segment(
-                challenge_id=ch.challenge_id,
-                round_id=ch.round_id,
-                target_peer_id=ch.target_peer_id,
-                initial_weights=init_w,
-                claimed_trace=claimed,
-            )
+
+            if ch.base_checkpoint_blake3 == "initial_seed_42":
+                torch.manual_seed(42)
+                tmp_m = FineGrainedMoEModel(self.model_cfg).to("cpu")
+                init_w = {k: v.detach().cpu().clone() for k, v in tmp_m.state_dict().items()}
+            else:
+                init_w = self.optimizer.snapshot_master_weights_cpu()
+
+            if ch.claimed_commitments:
+                # Live replay audit against target's claimed SparseStepCommitments with binary-search bisection!
+                honest_trace = record_worker_segment(
+                    cfg=self.model_cfg,
+                    initial_weights=init_w,
+                    shard_offsets=shards,
+                    batch_loader=self.batch_loader,
+                    lr=2e-3,
+                    device=self.device,
+                )
+                claimed_map = {
+                    int(c.step_index): bytes(c.combined_hash) for c in ch.claimed_commitments
+                }
+                sorted_steps = sorted(s for s in claimed_map if s in honest_trace.step_commitments)
+                end_step = sorted_steps[-1] if sorted_steps else honest_trace.segment_end_step
+                expected_end = honest_trace.step_commitments[end_step].combined_hash
+                observed_end = claimed_map.get(end_step, b"")
+
+                if observed_end == expected_end:
+                    verdict = sign_audit_verdict(
+                        self.keypair,
+                        dataplane_pb2.ReplayAuditVerdict(
+                            challenge_id=ch.challenge_id,
+                            round_id=ch.round_id,
+                            target_peer_id=ch.target_peer_id,
+                            outcome=dataplane_pb2.AUDIT_OUTCOME_PASS,
+                            divergent_step_index=0,
+                            expected_step_hash=expected_end,
+                            observed_step_hash=observed_end,
+                            max_ulp_delta=0.0,
+                            max_abs_delta=0.0,
+                            auditor_gpu_arch=self.cfg.gpu_arch,
+                            verified_unix_ms=int(time.time() * 1000),
+                        ),
+                    )
+                else:
+                    # Binary-search bisection over claimed step commitments to isolate exact first tampered step!
+                    lo, hi = 0, len(sorted_steps) - 1
+                    first_bad_step = end_step
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        s = sorted_steps[mid]
+                        if claimed_map[s] != honest_trace.step_commitments[s].combined_hash:
+                            first_bad_step = s
+                            hi = mid - 1
+                        else:
+                            lo = mid + 1
+                    verdict = sign_audit_verdict(
+                        self.keypair,
+                        dataplane_pb2.ReplayAuditVerdict(
+                            challenge_id=ch.challenge_id,
+                            round_id=ch.round_id,
+                            target_peer_id=ch.target_peer_id,
+                            outcome=dataplane_pb2.AUDIT_OUTCOME_CHEAT_DETECTED,
+                            divergent_step_index=first_bad_step,
+                            expected_step_hash=honest_trace.step_commitments[first_bad_step].combined_hash,
+                            observed_step_hash=claimed_map[first_bad_step],
+                            max_ulp_delta=1000000.0,
+                            max_abs_delta=1.0,
+                            auditor_gpu_arch=self.cfg.gpu_arch,
+                            verified_unix_ms=int(time.time() * 1000),
+                        ),
+                    )
+            else:
+                claimed = record_worker_segment(
+                    cfg=self.model_cfg,
+                    initial_weights=init_w,
+                    shard_offsets=shards,
+                    batch_loader=self.batch_loader,
+                    lr=2e-3,
+                    device=self.device,
+                )
+                verdict = auditor.audit_segment(
+                    challenge_id=ch.challenge_id,
+                    round_id=ch.round_id,
+                    target_peer_id=ch.target_peer_id,
+                    initial_weights=init_w,
+                    claimed_trace=claimed,
+                )
+            audit_ms = (time.monotonic() - t_audit) * 1000.0
             try:
-                self.coord_client.submit_replay_audit_verdict(verdict)
+                ack = self.coord_client.submit_replay_audit_verdict(verdict)
+                self._emit_event(
+                    {
+                        "type": "replay_audit_verdict",
+                        "challenge_id": ch.challenge_id,
+                        "round_id": int(ch.round_id),
+                        "target_peer_id": ch.target_peer_id,
+                        "auditor_peer_id": self.keypair.peer_id(),
+                        "outcome": int(verdict.outcome),
+                        "divergent_step_index": int(verdict.divergent_step_index),
+                        "target_evicted": bool(ack.target_evicted),
+                        "log_leaf_index": int(ack.log_leaf_index),
+                        "audit_latency_ms": round(audit_ms, 2),
+                    }
+                )
             except grpc.RpcError as exc:
                 print(
                     f"[worker {self.keypair.peer_id()[:10]}] submit_replay_audit_verdict failed: {exc.details()}",

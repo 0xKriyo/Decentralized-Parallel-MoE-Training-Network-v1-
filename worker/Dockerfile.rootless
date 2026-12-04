@@ -16,15 +16,14 @@ WORKDIR /build
 RUN pip install --no-cache-dir "uv==0.6.14"
 
 COPY pyproject.toml uv.lock* ./
-COPY src ./src
 
-# Install dependencies into an isolated venv (CPU-only wheel option supported via ARG TORCH_INDEX_URL)
+# Install dependencies into an isolated venv before copying src so Python edits hit build cache.
 ARG TORCH_INDEX_URL=""
 RUN uv venv /opt/venv && \
     if [ -n "$TORCH_INDEX_URL" ]; then \
-        uv pip install --python /opt/venv/bin/python --extra-index-url "$TORCH_INDEX_URL" .; \
+        uv pip install --python /opt/venv/bin/python --extra-index-url "$TORCH_INDEX_URL" -r pyproject.toml; \
     else \
-        uv pip install --python /opt/venv/bin/python .; \
+        uv pip install --python /opt/venv/bin/python -r pyproject.toml; \
     fi
 
 FROM python:3.12.9-slim-bookworm AS runtime

@@ -131,6 +131,34 @@ func (t *Tracker) Get(peerID string) (Record, bool) {
 	return *rec, true
 }
 
+// GetRoundFaults returns deterministic copies of all recorded pipeline faults for roundID.
+func (t *Tracker) GetRoundFaults(roundID uint64) []PendingFault {
+	keys := make([]string, 0)
+	for k, pf := range t.pendingFaults {
+		if pf.RoundID == roundID {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	out := make([]PendingFault, 0, len(keys))
+	for _, k := range keys {
+		orig := t.pendingFaults[k]
+		cp := PendingFault{
+			RoundID:        orig.RoundID,
+			PipelineID:     orig.PipelineID,
+			AccusedPeerID:  orig.AccusedPeerID,
+			AccusedStage:   orig.AccusedStage,
+			ReporterStages: make(map[uint32]bool, len(orig.ReporterStages)),
+			PenaltyApplied: orig.PenaltyApplied,
+		}
+		for s, v := range orig.ReporterStages {
+			cp.ReporterStages[s] = v
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
 // EffectiveTier combines a peer's hardware/network eligible tier with its probation/eviction status.
 // Fresh keys in probation are strictly locked to TIER_PROBATION (Tier 3 probation pool) regardless of GPU/bandwidth.
 func (t *Tracker) EffectiveTier(peerID string, hardwareTier controlv1.Tier) controlv1.Tier {

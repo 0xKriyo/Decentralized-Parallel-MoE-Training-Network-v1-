@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -102,6 +103,7 @@ func main() {
 		log.Fatalf("write coord_seed.hex: %v", err)
 	}
 
+	peerManifest := make(map[string]string)
 	for _, name := range strings.Split(*workersCSV, ",") {
 		name = strings.TrimSpace(name)
 		if name == "" {
@@ -111,6 +113,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("GenerateKeyPair(%s): %v", name, err)
 		}
+		peerManifest[name] = kp.PeerID()
 		wCert, wKey, _, err := pki.IssueWorkerCertPEM(kp)
 		if err != nil {
 			log.Fatalf("IssueWorkerCertPEM(%s): %v", name, err)
@@ -133,6 +136,14 @@ func main() {
 		}
 	}
 
+	manifestJSON, err := json.MarshalIndent(peerManifest, "", "  ")
+	if err != nil {
+		log.Fatalf("marshal manifest: %v", err)
+	}
+	if err := writeOwnedFile(filepath.Join(*outDir, "manifest.json"), append(manifestJSON, '\n'), 0o644, -1, -1); err != nil {
+		log.Fatalf("write manifest.json: %v", err)
+	}
+
 	fmt.Printf("pki-init complete: out=%s coord_pub_hex=%s workers=%d\n",
-		*outDir, hex.EncodeToString(coordKP.PublicKey()), len(strings.Split(*workersCSV, ",")))
+		*outDir, hex.EncodeToString(coordKP.PublicKey()), len(peerManifest))
 }
